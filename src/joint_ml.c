@@ -902,6 +902,375 @@ jml_inner_grow (jml_ctx *c)
                       h0 + ldet + 0.5 * (double) d * log (2.0 * PI));
 }
 
+/* ---- skyline=PARAM: one population's spells with Theta multipliers ----
+   a spell's clock runs through the segments without restarting
+   (mlh_u_spell()): u = sum_s w_s len_s with w_s the scaled rate of the
+   segment, rate_s = k(k-1) / (mu inh Theta tau_s) + k M_tot / mu; an event
+   at the end in segment e: f(u) scaled(rate_e)^(1/alpha) / rate_e times
+   its own rate (mlh_logp_perpop_sky()) */
+double
+jml_pop_logp_sky (const double *sp, long n, long numpop, double mu, double inh,
+                  double theta, const double *M, const jml_alpha *A, int scale, double lc,
+                  long ns, const double *segt, const double *tau)
+{
+  double mtot = 0.0, v = 0.0, lrate[3 + 2];
+  long i, j, s;
+  if (!(theta > 0.0))
+    return -HUGE_VAL;
+  for (j = 0; j < numpop; j++)
+    {
+      mtot += M[j];
+      lrate[2 + j] = M[j] > 0.0 ? log (M[j] / mu) : -HUGE_VAL;
+    }
+  const double cpair = 1.0 / (mu * inh * theta), mrate = mtot / mu;
+  const double a = A->alpha, ia = 1.0 / a, lcs = (a - 1.0) * lc;
+  for (i = 0; i < n; i++)
+    {
+      const long kind = JML_PKIND (sp[JML_SPW * i]);
+      const double k = (double) JML_PK (sp[JML_SPW * i]);
+      const double a0 = sp[JML_SPW * i + 2], b = a0 + exp (sp[JML_SPW * i + 1]);
+      double u = 0.0, lam_end = 0.0;
+      long sb = 0;
+      if (kind >= 2 && lrate[kind] == -HUGE_VAL)
+        return -HUGE_VAL;
+      for (s = 0; s < ns; s++)
+        {
+          const double lo = a0 > segt[s] ? a0 : segt[s], hi = b < segt[s + 1] ? b : segt[s + 1];
+          const double lam = k * (k - 1.0) * cpair / tau[s] + k * mrate;
+          if (b > segt[s])
+            {
+              sb = s;
+              lam_end = lam;
+            }
+          if (!(hi > lo) || !(lam > 0.0))
+            continue;
+          if (A->one || scale == ML_SCALE_INVARIANT)
+            u += lam * (hi - lo);
+          else
+            u += exp (ia * (log (lam) + (scale == ML_SCALE_LOCUS ? lcs : 0.0))) * (hi - lo);
+        }
+      if (!(u > 0.0) || !(lam_end > 0.0))
+        {
+          if (kind > 0)
+            return -HUGE_VAL;
+          continue;
+        }
+      const double lr = kind == 1 ? log (2.0 * cpair / tau[sb]) : (kind >= 2 ? lrate[kind] : 0.0);
+      if (A->one)
+        v += lr - u;
+      else if (kind == 0)
+        v += jml_logS (A, log (u));
+      else
+        {
+          const double ll = log (lam_end);
+          const double lls = scale == ML_SCALE_INVARIANT ? a * ll : (scale == ML_SCALE_LOCUS ? ll + lcs : ll);
+          v += jml_logf (A, log (u)) + lls * ia - ll + lr;
+        }
+    }
+  return v;
+}
+
+/* the integrand in y = (logit Theta, [logit M_tot / (r mmax)], w_1..):
+   priors, Jacobians, the multipliers' prior, the spells */
+static double
+jml_hsky (jml_ctx *c, const double *y, long d)
+{
+  jml_inner *I = c->I;
+  const double th = I->tlo + (I->thi - I->tlo) * jml_sig (y[0]);
+  double v = jml_logsig (y[0]) + jml_logsig (-y[0]) + log (I->thi - I->tlo) + I->logprior (I->ctx, th);
+  double tau[JML_DMAX + 1], prev = 0.0;
+  long j, s, off = 1;
+  for (j = 0; j < c->numpop; j++)
+    c->M[j] = 0.0;
+  if (I->r > 0)
+    {
+      const double span = (double) I->r * I->mmax;
+      const double mt = span * jml_sig (y[1]);
+      if (!(mt > 0.0))
+        return -HUGE_VAL;
+      c->M[I->mig_to[0]] = mt;
+      v += jml_logsig (y[1]) + jml_logsig (-y[1]) + log (span)
+        + (double) (I->r - 1) * log (mt) + jml_logD (I->r, c->m, I->mmax / mt)
+        - (double) I->r * log (I->mmax);
+      off = 2;
+    }
+  tau[0] = 1.0;
+  for (s = 1; s < I->nseg; s++)
+    {
+      const double yy = y[off + s - 1];
+      double w;
+      if (I->skytype == SKYPRIOR_LOGUNIFORM)
+        {   /* flat in w on [log a, log b] (as the recursion jc_sky_logR()) */
+          const double la = log (I->skya) > -SKYLINE_HISTMAX ? log (I->skya) : -SKYLINE_HISTMAX;
+          const double lb = log (I->skyb) < SKYLINE_HISTMAX ? log (I->skyb) : SKYLINE_HISTMAX;
+          w = la + (lb - la) * jml_sig (yy);
+          v += jml_logsig (yy) + jml_logsig (-yy) + log (lb - la);
+        }
+      else
+        {   /* normal random walk on w, sd skya (normalized, as the kernel
+               of jc_sky_logR()), |w| <= SKYLINE_HISTMAX */
+          w = yy;
+          if (fabs (w) > SKYLINE_HISTMAX)
+            return -HUGE_VAL;
+          const double x = (w - prev) / I->skya;
+          v += -0.5 * x * x - log (I->skya) - 0.5 * log (2.0 * PI);
+          prev = w;
+        }
+      tau[s] = exp (w);
+    }
+  (void) d;
+  if (v == -HUGE_VAL || !isfinite (v))
+    return -HUGE_VAL;
+  return v + jml_pop_logp_sky (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
+                               I->nseg, I->segt, tau);
+}
+
+/* Cholesky of a symmetric positive definite d x d matrix, FALSE if not */
+static int
+jml_cholg (const double *A, long d, double *L)
+{
+  long i, j, k;
+  for (i = 0; i < d * d; i++)
+    L[i] = 0.0;
+  for (i = 0; i < d; i++)
+    for (j = 0; j <= i; j++)
+      {
+        double s = A[i * d + j];
+        for (k = 0; k < j; k++)
+          s -= L[i * d + k] * L[j * d + k];
+        if (i == j)
+          {
+            if (!(s > 0.0))
+              return 0;
+            L[i * d + i] = sqrt (s);
+          }
+        else
+          L[i * d + j] = s / L[j * d + j];
+      }
+  return 1;
+}
+
+/* solve L L^T x = b */
+static void
+jml_cholsolve (const double *L, long d, const double *b, double *x)
+{
+  double t[JML_DMAX];
+  long i, j;
+  for (i = 0; i < d; i++)
+    {
+      double s = b[i];
+      for (j = 0; j < i; j++)
+        s -= L[i * d + j] * t[j];
+      t[i] = s / L[i * d + i];
+    }
+  for (i = d - 1; i >= 0; i--)
+    {
+      double s = t[i];
+      for (j = i + 1; j < d; j++)
+        s -= L[j * d + i] * x[j];
+      x[i] = s / L[i * d + i];
+    }
+}
+
+static void
+jml_sky_gradhess (jml_ctx *c, const double *y, long d, double h0, double *g, double *H)
+{
+  const double hd = 1e-3;
+  double yy[JML_DMAX];
+  long q, r, s;
+  for (q = 0; q < d; q++)
+    {
+      memcpy (yy, y, sizeof (double) * (size_t) d);
+      yy[q] = y[q] + hd;
+      const double fp = jml_hsky (c, yy, d);
+      yy[q] = y[q] - hd;
+      const double fm = jml_hsky (c, yy, d);
+      g[q] = (fp - fm) / (2.0 * hd);
+      H[q * d + q] = (fp - 2.0 * h0 + fm) / (hd * hd);
+    }
+  for (q = 0; q < d; q++)
+    for (r = q + 1; r < d; r++)
+      {
+        double f[4];
+        for (s = 0; s < 4; s++)
+          {
+            memcpy (yy, y, sizeof (double) * (size_t) d);
+            yy[q] += (s & 1) ? -hd : hd;
+            yy[r] += (s & 2) ? -hd : hd;
+            f[s] = jml_hsky (c, yy, d);
+          }
+        H[q * d + r] = H[r * d + q] = (f[0] - f[1] - f[2] + f[3]) / (4.0 * hd * hd);
+      }
+}
+
+/* -H made positive definite by a diagonal shift, its Cholesky factor */
+static void
+jml_sky_posdef (const double *H, long d, double *L)
+{
+  double A[JML_DMAX * JML_DMAX], shift = 0.0;
+  long i, it;
+  for (it = 0; it < 80; it++)
+    {
+      for (i = 0; i < d * d; i++)
+        A[i] = -H[i];
+      for (i = 0; i < d; i++)
+        A[i * d + i] += shift;
+      if (jml_cholg (A, d, L))
+        return;
+      shift = shift > 0.0 ? 4.0 * shift : 1e-8;
+    }
+  for (i = 0; i < d * d; i++)
+    A[i] = (i % (d + 1) == 0) ? 1.0 : 0.0;
+  jml_cholg (A, d, L);
+}
+
+/* the inner integral with skyline multipliers: Newton to the mode, then
+   tensor Gauss-Hermite (7 nodes) up to JML_GHMAXD dimensions, the Laplace
+   approximation above (MIGRATE_JML_GHMAXD overrides); see
+   docs/force_compatibility.md note b */
+static double
+jml_inner_sky (jml_ctx *c)
+{
+  jml_inner *I = c->I;
+  const long d = 1 + (I->r > 0 ? 1 : 0) + (I->nseg - 1);
+  double y[JML_DMAX], g[JML_DMAX], H[JML_DMAX * JML_DMAX], L[JML_DMAX * JML_DMAX];
+  double C[JML_DMAX * JML_DMAX], LC[JML_DMAX * JML_DMAX];
+  long i, j, it, q;
+  static long ghmaxd = -1;
+  if (ghmaxd < 0)
+    ghmaxd = getenv ("MIGRATE_JML_GHMAXD") != NULL ? atol (getenv ("MIGRATE_JML_GHMAXD")) : JML_GHMAXD;
+  if (d > JML_DMAX)
+    return -HUGE_VAL;
+  if (!I->started)
+    {   /* coarse search over Theta (and M_tot) with every multiplier at 1 */
+      double best = -HUGE_VAL, z[JML_DMAX];
+      for (q = 0; q < d; q++)
+        z[q] = 0.0;
+      if (I->skytype == SKYPRIOR_LOGUNIFORM)
+        for (q = 1 + (I->r > 0 ? 1 : 0); q < d; q++)
+          {   /* the logit of w = 0 */
+            const double la = log (I->skya) > -SKYLINE_HISTMAX ? log (I->skya) : -SKYLINE_HISTMAX;
+            const double lb = log (I->skyb) < SKYLINE_HISTMAX ? log (I->skyb) : SKYLINE_HISTMAX;
+            const double p = (0.0 - la) / (lb - la);
+            z[q] = (p > 0.0 && p < 1.0) ? log (p / (1.0 - p)) : 0.0;
+          }
+      memcpy (I->y, z, sizeof (double) * (size_t) d);
+      for (i = 0; i < 25; i++)
+        for (j = 0; j < (I->r > 0 ? 25 : 1); j++)
+          {
+            z[0] = -12.0 + (double) i;
+            if (I->r > 0)
+              z[1] = -14.0 + (double) j;
+            const double v = jml_hsky (c, z, d);
+            if (v > best)
+              {
+                best = v;
+                memcpy (I->y, z, sizeof (double) * (size_t) d);
+              }
+          }
+      I->started = 1;
+    }
+  memcpy (y, I->y, sizeof (double) * (size_t) d);
+  double h0 = jml_hsky (c, y, d);
+  if (h0 == -HUGE_VAL)
+    {   /* the warm start may lie outside (another genealogy's mode) */
+      for (q = 0; q < d; q++)
+        y[q] = 0.0;
+      h0 = jml_hsky (c, y, d);
+    }
+  for (it = 0; it < 100; it++)
+    {
+      double step[JML_DMAX], sz = 0.0, lam = 1.0, hn = -HUGE_VAL, yn[JML_DMAX];
+      jml_sky_gradhess (c, y, d, h0, g, H);
+      jml_sky_posdef (H, d, L);
+      jml_cholsolve (L, d, g, step);
+      for (i = 0; i < d; i++)
+        {
+          if (step[i] > 2.0) step[i] = 2.0;
+          if (step[i] < -2.0) step[i] = -2.0;
+          sz += fabs (step[i]);
+        }
+      for (q = 0; q < 30; q++)
+        {
+          for (i = 0; i < d; i++)
+            yn[i] = y[i] + lam * step[i];
+          hn = jml_hsky (c, yn, d);
+          if (hn >= h0)
+            {
+              memcpy (y, yn, sizeof (double) * (size_t) d);
+              break;
+            }
+          lam *= 0.5;
+        }
+      const double gain = hn - h0;
+      if (hn >= h0)
+        h0 = hn;
+      if (sz < 1e-7 || (gain >= 0.0 && gain < 1e-11) || q == 30)
+        break;
+    }
+  if (h0 == -HUGE_VAL)
+    return -HUGE_VAL;
+  jml_sky_gradhess (c, y, d, h0, g, H);
+  memcpy (I->y, y, sizeof (double) * (size_t) d);
+  jml_sky_posdef (H, d, L);
+  for (j = 0; j < d; j++)
+    {   /* C = (-H)^-1 */
+      double e[JML_DMAX], x[JML_DMAX];
+      for (i = 0; i < d; i++)
+        e[i] = i == j ? 1.0 : 0.0;
+      jml_cholsolve (L, d, e, x);
+      for (i = 0; i < d; i++)
+        C[i * d + j] = x[i];
+    }
+  for (i = 0; i < d; i++)
+    for (j = 0; j < i; j++)
+      C[i * d + j] = C[j * d + i] = 0.5 * (C[i * d + j] + C[j * d + i]);
+  if (!jml_cholg (C, d, LC))
+    return -HUGE_VAL;
+  double ldet = 0.0;
+  for (i = 0; i < d; i++)
+    ldet += log (LC[i * d + i]);
+  const double lap = h0 + ldet + 0.5 * (double) d * log (2.0 * PI);
+  if (d > ghmaxd)
+    return lap;
+  static const double x7[4] = {0.0, 0.816287882858964663, 1.673551628767471446, 2.651961356835233492};
+  static const double w7[4] = {0.810264617556807327, 0.425607252610127800, 0.0545155828191270306,
+                               0.000971781245099519154};
+  long nn = 1, idx;
+  for (q = 0; q < d; q++)
+    nn *= 7;
+  double *vals = (double *) mycalloc ((size_t) nn, sizeof (double));
+  double mx = -HUGE_VAL, sum = 0.0;
+  for (idx = 0; idx < nn; idx++)
+    {
+      long rem = idx;
+      double xv[JML_DMAX], zz[JML_DMAX], v = 0.0;
+      for (q = 0; q < d; q++)
+        {
+          const long k = rem % 7 - 3, aa = k < 0 ? -k : k;
+          rem /= 7;
+          xv[q] = M_SQRT2 * (k < 0 ? -x7[aa] : x7[aa]);
+          v += log (w7[aa]) + x7[aa] * x7[aa];
+        }
+      for (i = 0; i < d; i++)
+        {
+          zz[i] = y[i];
+          for (j = 0; j <= i; j++)
+            zz[i] += LC[i * d + j] * xv[j];
+        }
+      v += jml_hsky (c, zz, d);
+      vals[idx] = v;
+      if (v > mx)
+        mx = v;
+    }
+  for (idx = 0; idx < nn && mx > -HUGE_VAL; idx++)
+    sum += exp (vals[idx] - mx);
+  myfree (vals);
+  if (mx == -HUGE_VAL)
+    return -HUGE_VAL;
+  return jml_lapstat (d, mx + log (sum) + ldet + 0.5 * (double) d * LOG2, lap);
+}
+
 /// log of one population's inner integral at fixed alpha
 double
 jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
@@ -954,6 +1323,13 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
               c.m[q < 2 ? q : 1] += 1;
           c.spr[JML_SPW * i] += (double) (I->mig_to[0] - (kind - 2));
         }
+    }
+  if (I->nseg > 1)
+    {
+      const double v = jml_inner_sky (&c);
+      myfree (c.M);
+      myfree (c.spr);
+      return v;
     }
   if (I->grow)
     {
@@ -1173,5 +1549,305 @@ jml_alpha_nodes (double amin, double amax, double *x, double *w)
           x[n] = c + 0.5 * h * gx[q];
           w[n++] = 0.5 * h * gw[q];
         }
+    }
+}
+
+/* ------------------------------------------------ test: skyline x ML
+   MIGRATE_JML_SKYTEST=ns (2..8): one population's spells with ns skyline
+   segments on Theta (multipliers tau_s, log random-walk prior with sd sig,
+   tau_0 = 1), segment boundaries equally spaced over 0.9 of the genealogy's
+   depth; the log integral over (logit Theta, log tau_1..ns-1) by the
+   Laplace approximation and by tensor Gauss-Hermite with 5 and 7 nodes per
+   dimension around the same mode (a test of Laplace in more dimensions;
+   the joint does not use this) */
+#define JML_SKYMAX 8
+typedef struct
+{
+  const double *sp;
+  long n, d;
+  double mu, inh, sig, tlo, thi;
+  const jml_alpha *A;
+  double segt[JML_SKYMAX + 1];
+} jml_skyctx;
+
+static double
+jml_sky_h (const jml_skyctx *z, const double *y)
+{
+  const long d = z->d, ns = d;
+  const double th = z->tlo + (z->thi - z->tlo) * jml_sig (y[0]);
+  double v = jml_logsig (y[0]) + jml_logsig (-y[0]);   /* uniform prior x Jacobian */
+  double tau[JML_SKYMAX], prev = 0.0;
+  long s, i;
+  tau[0] = 1.0;
+  for (s = 1; s < ns; s++)
+    {
+      const double x = (y[s] - prev) / z->sig;
+      v += -0.5 * x * x - log (z->sig) - 0.5 * log (2.0 * PI);
+      tau[s] = exp (y[s]);
+      prev = y[s];
+    }
+  if (!(th > 0.0))
+    return -HUGE_VAL;
+  const double cpair = 1.0 / (z->mu * z->inh * th);
+  for (i = 0; i < z->n; i++)
+    {
+      const long kind = JML_PKIND (z->sp[JML_SPW * i]);
+      const double k = (double) JML_PK (z->sp[JML_SPW * i]);
+      const double a = z->sp[JML_SPW * i + 2], b = a + exp (z->sp[JML_SPW * i + 1]);
+      double u = 0.0;
+      long sb = 0;
+      for (s = 0; s < ns; s++)
+        {
+          const double lo = a > z->segt[s] ? a : z->segt[s];
+          const double hi = b < z->segt[s + 1] ? b : z->segt[s + 1];
+          if (hi > lo)
+            u += k * (k - 1.0) * cpair / tau[s] * (hi - lo);
+          if (b > z->segt[s])
+            sb = s;
+        }
+      if (!(u > 0.0))
+        {
+          if (kind > 0)
+            return -HUGE_VAL;
+          continue;
+        }
+      const double lr = kind == 1 ? log (2.0 * cpair / tau[sb]) : 0.0;
+      if (kind >= 2)
+        return -HUGE_VAL;   /* one population, no migration */
+      if (z->A->one)
+        v += lr - u;
+      else if (kind == 0)
+        v += jml_logS (z->A, log (u));
+      else
+        v += jml_logf (z->A, log (u)) + lr;
+    }
+  return v;
+}
+
+static int
+jml_cholg_t (const double *A, long d, double *L)
+{
+  long i, j, k;
+  for (i = 0; i < d * d; i++)
+    L[i] = 0.0;
+  for (i = 0; i < d; i++)
+    for (j = 0; j <= i; j++)
+      {
+        double s = A[i * d + j];
+        for (k = 0; k < j; k++)
+          s -= L[i * d + k] * L[j * d + k];
+        if (i == j)
+          {
+            if (!(s > 0.0))
+              return 0;
+            L[i * d + i] = sqrt (s);
+          }
+        else
+          L[i * d + j] = s / L[j * d + j];
+      }
+  return 1;
+}
+
+/* Hessian (and gradient) by central differences */
+static void
+jml_sky_gh (const jml_skyctx *z, const double *y, double h0, double *g, double *H)
+{
+  const long d = z->d;
+  const double hd = 1e-3;
+  double yy[JML_SKYMAX];
+  long q, r, s;
+  for (q = 0; q < d; q++)
+    {
+      memcpy (yy, y, sizeof (double) * (size_t) d);
+      yy[q] = y[q] + hd;
+      const double fp = jml_sky_h (z, yy);
+      yy[q] = y[q] - hd;
+      const double fm = jml_sky_h (z, yy);
+      g[q] = (fp - fm) / (2.0 * hd);
+      H[q * d + q] = (fp - 2.0 * h0 + fm) / (hd * hd);
+    }
+  for (q = 0; q < d; q++)
+    for (r = q + 1; r < d; r++)
+      {
+        double f[4];
+        for (s = 0; s < 4; s++)
+          {
+            memcpy (yy, y, sizeof (double) * (size_t) d);
+            yy[q] += (s & 1) ? -hd : hd;
+            yy[r] += (s & 2) ? -hd : hd;
+            f[s] = jml_sky_h (z, yy);
+          }
+        H[q * d + r] = H[r * d + q] = (f[0] - f[1] - f[2] + f[3]) / (4.0 * hd * hd);
+      }
+}
+
+/* solve L L^T x = b */
+static void
+jml_cholsolve_t (const double *L, long d, const double *b, double *x)
+{
+  double t[JML_SKYMAX];
+  long i, j;
+  for (i = 0; i < d; i++)
+    {
+      double s = b[i];
+      for (j = 0; j < i; j++)
+        s -= L[i * d + j] * t[j];
+      t[i] = s / L[i * d + i];
+    }
+  for (i = d - 1; i >= 0; i--)
+    {
+      double s = t[i];
+      for (j = i + 1; j < d; j++)
+        s -= L[j * d + i] * x[j];
+      x[i] = s / L[i * d + i];
+    }
+}
+
+/// skyline test: out[0] Laplace, out[1] GH 5, out[2] GH 7 (log integrals)
+void
+jml_skytest (const double *sp, long n, double mu, double inh, double tlo, double thi,
+             const jml_alpha *A, long ns, double sig, double *out)
+{
+  jml_skyctx z;
+  const long d = ns;
+  double y[JML_SKYMAX], g[JML_SKYMAX], H[JML_SKYMAX * JML_SKYMAX], Am[JML_SKYMAX * JML_SKYMAX];
+  double L[JML_SKYMAX * JML_SKYMAX], C[JML_SKYMAX * JML_SKYMAX], LC[JML_SKYMAX * JML_SKYMAX];
+  long i, j, it, q;
+  memset (&z, 0, sizeof (z));
+  z.sp = sp; z.n = n; z.d = d; z.mu = mu; z.inh = inh; z.sig = sig; z.tlo = tlo; z.thi = thi; z.A = A;
+  double depth = 0.0;
+  for (i = 0; i < n; i++)
+    {
+      const double b = sp[JML_SPW * i + 2] + exp (sp[JML_SPW * i + 1]);
+      if (b > depth)
+        depth = b;
+    }
+  for (q = 0; q < ns; q++)
+    z.segt[q] = 0.9 * depth * (double) q / (double) ns;
+  z.segt[0] = -HUGE_VAL;
+  z.segt[ns] = HUGE_VAL;
+  out[0] = out[1] = out[2] = NAN;
+  /* start: Theta by a coarse search, multipliers at 1 */
+  double best = -HUGE_VAL, yb = 0.0;
+  for (q = 0; q < d; q++)
+    y[q] = 0.0;
+  for (i = 0; i < 25; i++)
+    {
+      y[0] = -12.0 + (double) i;
+      const double v = jml_sky_h (&z, y);
+      if (v > best)
+        {
+          best = v;
+          yb = y[0];
+        }
+    }
+  y[0] = yb;
+  double h0 = jml_sky_h (&z, y);
+  for (it = 0; it < 200; it++)
+    {
+      double step[JML_SKYMAX], shift = 0.0;
+      jml_sky_gh (&z, y, h0, g, H);
+      for (q = 0; q < 60; q++)
+        {
+          for (i = 0; i < d * d; i++)
+            Am[i] = -H[i];
+          for (i = 0; i < d; i++)
+            Am[i * d + i] += shift;
+          if (jml_cholg_t (Am, d, L))
+            break;
+          shift = shift > 0.0 ? 4.0 * shift : 1e-8;
+        }
+      jml_cholsolve_t (L, d, g, step);
+      double sz = 0.0;
+      for (i = 0; i < d; i++)
+        {
+          if (step[i] > 2.0) step[i] = 2.0;
+          if (step[i] < -2.0) step[i] = -2.0;
+          sz += fabs (step[i]);
+        }
+      double lam = 1.0, hn = -HUGE_VAL, yn[JML_SKYMAX];
+      for (q = 0; q < 30; q++)
+        {
+          for (i = 0; i < d; i++)
+            yn[i] = y[i] + lam * step[i];
+          hn = jml_sky_h (&z, yn);
+          if (hn >= h0)
+            {
+              memcpy (y, yn, sizeof (double) * (size_t) d);
+              break;
+            }
+          lam *= 0.5;
+        }
+      const double gain = hn - h0;
+      if (hn >= h0)
+        h0 = hn;
+      if (sz < 1e-7 || (gain >= 0.0 && gain < 1e-12) || q == 30)
+        break;
+    }
+  jml_sky_gh (&z, y, h0, g, H);
+  for (i = 0; i < d * d; i++)
+    Am[i] = -H[i];
+  if (!jml_cholg_t (Am, d, L))
+    return;
+  for (j = 0; j < d; j++)
+    {
+      double e[JML_SKYMAX] = {0}, x[JML_SKYMAX];
+      e[j] = 1.0;
+      jml_cholsolve_t (L, d, e, x);
+      for (i = 0; i < d; i++)
+        C[i * d + j] = x[i];
+    }
+  for (i = 0; i < d; i++)
+    for (j = 0; j < i; j++)
+      C[i * d + j] = C[j * d + i] = 0.5 * (C[i * d + j] + C[j * d + i]);
+  if (!jml_cholg_t (C, d, LC))
+    return;
+  double ldet = 0.0;
+  for (i = 0; i < d; i++)
+    ldet += log (LC[i * d + i]);
+  out[0] = h0 + ldet + 0.5 * (double) d * log (2.0 * PI);
+  /* tensor Gauss-Hermite, 5 and 7 nodes */
+  static const double x5[3] = {0.0, 0.958572464613818507, 2.020182870456085632};
+  static const double w5[3] = {0.945308720482941881, 0.393619323152241159, 0.0199532420590459132};
+  static const double x7[4] = {0.0, 0.816287882858964663, 1.673551628767471446, 2.651961356835233492};
+  static const double w7[4] = {0.810264617556807327, 0.425607252610127800, 0.0545155828191270306,
+                               0.000971781245099519154};
+  long r;
+  for (r = 0; r < 2; r++)
+    {
+      const long m = r == 0 ? 5 : 7, hm = m / 2;
+      const double *xx = r == 0 ? x5 : x7, *ww = r == 0 ? w5 : w7;
+      long nn = 1, idx;
+      for (q = 0; q < d; q++)
+        nn *= m;
+      double mx = -HUGE_VAL, sum = 0.0;
+      double *vals = (double *) malloc (sizeof (double) * (size_t) nn);
+      for (idx = 0; idx < nn; idx++)
+        {
+          long rem = idx;
+          double xv[JML_SKYMAX], zz[JML_SKYMAX], v = 0.0;
+          for (q = 0; q < d; q++)
+            {
+              const long k = rem % m - hm;
+              rem /= m;
+              const long a = k < 0 ? -k : k;
+              xv[q] = M_SQRT2 * (k < 0 ? -xx[a] : xx[a]);
+              v += log (ww[a]) + xx[a] * xx[a];
+            }
+          for (i = 0; i < d; i++)
+            {
+              zz[i] = y[i];
+              for (j = 0; j <= i; j++)
+                zz[i] += LC[i * d + j] * xv[j];
+            }
+          v += jml_sky_h (&z, zz);
+          vals[idx] = v;
+          if (v > mx)
+            mx = v;
+        }
+      for (idx = 0; idx < nn && mx > -HUGE_VAL; idx++)
+        sum += exp (vals[idx] - mx);
+      free (vals);
+      out[1 + r] = mx + log (sum) + ldet + 0.5 * (double) d * LOG2;
     }
 }

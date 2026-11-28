@@ -240,6 +240,10 @@ static void skyline_add_exposure(tetra **eventbins, long *eventbinnum, long pop,
     return;
   first = (long) (t0 / binsize);
   last = (long) (t1 / binsize);
+  if (first >= EVENTHIST_MAXBINS || first < 0)
+    return;
+  if (last >= EVENTHIST_MAXBINS)   /* memory guard: older exposure is not recorded */
+    last = EVENTHIST_MAXBINS - 1;
   skyline_ensure_bin(eventbins, eventbinnum, pop, last);
   for (bin = first; bin <= last; bin++)
     {
@@ -265,6 +269,8 @@ static void skyline_add_event(tetra **eventbins, long *eventbinnum, long pop,
                               double age, double binsize)
 {
   long bin = (long) (age / binsize);
+  if (bin >= EVENTHIST_MAXBINS || bin < 0)
+    return;
   skyline_ensure_bin(eventbins, eventbinnum, pop, bin);
   eventbins[pop][bin][1] += 1.0f;
 }
@@ -290,7 +296,7 @@ void calculate_expected_values(tetra **eventbins,
   const double t1 = (double) age;
   long p, q, m;
   double k, pr;
-  if (age > 1000.0)
+  if (age > EVENTHIST_MAXAGE)
     return;
   if (t0 < 0.0)
     t0 = 0.0;

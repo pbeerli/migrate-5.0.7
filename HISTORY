@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+November 28  Migrate 6.1.117 Mittag-Leffler alpha in the joint combination also with skyline
+             segments (Theta multipliers; Laplace approximation above 3
+             dimensions). The event histogram (mig-histogram) grew without limit
+             with very deep genealogies (94 GB without data and small alpha);
+             events older than 1000 or beyond 1e6 bins are no longer recorded.
 November 28  Migrate 6.1.116 Joint combination: sharp splits with gated migration into a
              population that is not a daughter of the split (e.g. into the
              ancestor) use the exact sharp terms (before: a narrow spike, Joint D

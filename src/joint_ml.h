@@ -22,6 +22,11 @@ extern void jml_alpha_free (jml_alpha *A);
 extern double jml_logS (const jml_alpha *A, double lu);
 extern double jml_logf (const jml_alpha *A, double lu);
 
+/* inner integral: dimensions at most, and up to how many tensor
+   Gauss-Hermite is used (above: the Laplace approximation) */
+#define JML_DMAX 16
+#define JML_GHMAXD 3
+
 /* doubles per spell: code, dt (log dt once prepared), start age */
 #define JML_SPW 3
 
@@ -58,7 +63,7 @@ typedef struct
   long r;
   long mig_to[8];
   double mmax;
-  double y[3];      /* warm start (logit coordinates) */
+  double y[JML_DMAX];   /* warm start (logit coordinates) */
   int started;
   /* growth (INVARIANT scale): the rate g of the population, integrated over
      [glo, ghi] with glogprior when grow, else fixed at gfix */
@@ -66,7 +71,21 @@ typedef struct
   double glo, ghi, gfix;
   double (*glogprior) (void *ctx, double g);
   void *gctx;
+  /* skyline=PARAM (7.0.141): free multipliers tau_1..tau_{nseg-1} of the
+     population's Theta (tau_0 = 1), integrated in w = log tau under the
+     log random walk (sd skya) or log-uniform on [log skya, log skyb]
+     prior; segment starts segt[0..nseg], segt[nseg] = infinity */
+  long nseg;
+  const double *segt;
+  int skytype;
+  double skya, skyb;
 } jml_inner;
+
+/* the same with skyline segments: tau[s] multiplies Theta in segment s
+   (segment starts segt[0..ns]); migration rates have no multipliers */
+extern double jml_pop_logp_sky (const double *sp, long n, long numpop, double mu, double inh,
+                                double theta, const double *M, const jml_alpha *A, int scale, double lc,
+                                long ns, const double *segt, const double *tau);
 
 extern double jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
                              double inh, const jml_alpha *A, int scale, double lc, jml_inner *inner);
@@ -74,5 +93,10 @@ extern double jml_inner_log (const double *sp, long n, long numpop, long pop, do
 /* Gauss-Legendre nodes for the alpha integral */
 #define JML_NALPHA 24
 extern void jml_alpha_nodes (double amin, double amax, double *x, double *w);
+
+/* test (MIGRATE_JML_SKYTEST): Laplace against Gauss-Hermite with skyline
+   multipliers on one population's Theta */
+extern void jml_skytest (const double *sp, long n, double mu, double inh, double tlo, double thi,
+                         const jml_alpha *A, long ns, double sig, double *out);
 
 #endif /*JOINT_ML_H*/

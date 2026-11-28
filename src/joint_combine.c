@@ -228,6 +228,7 @@ typedef struct
   long *split_to, *split_from; /* per split: daughter and ancestor population */
   double *split_b1;         /* per split: upper bound of the split time (s->max) */
   boolean *rb_ok;           /* per split: its crossings can be integrated */
+  double *mlsegt;           /* Mittag-Leffler with skyline: segment starts, nseg + 1 */
   boolean *sharp_pu;        /* sharp splits: a daughter or ancestor with its own
                                population unit, evaluated on the moved row
                                (set by jc_active) */
@@ -301,6 +302,7 @@ jc_layout_free (jc_layout *ly)
   myfree (ly->split_b1);
   myfree (ly->rb_ok);
   myfree (ly->sharp_pu);
+  myfree (ly->mlsegt);
   myfree (ly->sharp_par);
   myfree (ly->mzero);
 }
@@ -582,6 +584,11 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
       ly->off_sm = ly->nrow;
       ly->nrow += ly->nseg * ly->nmig;
     }
+  /* Mittag-Leffler with segments: the segment starts, the first from -inf
+     (a dated tip below 0 is in segment 0, mlh_seg()) */
+  ly->mlsegt = (double *) mycalloc ((size_t) (ly->nseg + 1), sizeof (double));
+  for (s = 0; s <= ly->nseg; s++)
+    ly->mlsegt[s] = s == 0 ? -HUGE_VAL : ly->segt[s];
   ly->off_sA = (long *) mycalloc ((size_t) numpop, sizeof (long));
   for (pop = 0; pop < numpop; pop++)
     {
@@ -1010,8 +1017,27 @@ jc_ml_supported (world_fmt *world)
 {
   const long numpop = world->numpop;
   long i, e, from, to;
-  if (numpop > 3 || world->timeelements > 2 || world->bayes->mu)
+  if (numpop > 3 || world->bayes->mu)
     return FALSE;
+  /* skyline=PARAM (6.1.117): free ('*') or constant ('c') multipliers of a
+     population's Theta, constant ('c') ones of its migration rates (a
+     route with its own multipliers would end the reduction to M_tot), no
+     growth; each population's inner integral gains one dimension per
+     free multiplier: tensor Gauss-Hermite up to JML_GHMAXD dimensions,
+     the Laplace approximation above (joint_ml.c) */
+  if (world->timeelements > 2)
+    {
+      if (!world->options->skyline_param || world->skymodel2 == NULL || world->has_growth
+          || world->timeelements - 1 + 1 > JML_DMAX)
+        return FALSE;
+      for (i = 0; i < world->numpop2; i++)
+        {
+          const char k = world->skymodel2[i];
+          if (i < numpop ? strchr ("*c", k) == NULL
+              : (strchr ("0dt", world->options->custm2[i]) == NULL && k != 'c'))
+            return FALSE;
+        }
+    }
   /* migration out of a daughter (forward in time): not with Mittag-Leffler */
   if (species_mig_gated_model (world))
     return FALSE;
@@ -2721,6 +2747,12 @@ jc_record_sample (world_fmt *world)
             double amin = 1.0, amax = 0.0, v = 0.0;
             long q, off = 0;
             memcpy (phi, world->param0, sizeof (double) * (size_t) ly.np);
+            for (q = 0; q < ly.nfree; q++)   /* skyline multipliers (tau) */
+              {
+                long sg2;
+                for (sg2 = 1; sg2 < ly.nseg; sg2++)
+                  phi[JC_TAU (&ly, q, sg2)] = world->timek[sg2 * world->numpop2 + ly.sky_k[q]];
+              }
             for (pop = 0; pop < numpop; pop++)
               if (ly.apar[pop] >= 0)
                 {
@@ -5417,6 +5449,17 @@ jc_ml_term (const jc_layout *ly, const double *st, const double *sp, long pop, c
         M[from] = jc_value (ly, phi, e);
       }
   const double alpha = ly->apar[pop] >= 0 ? phi[ly->apar[pop]] : ly->afix[pop];
+  if (ly->sky_j[pop] >= 0)
+    {   /* skyline=PARAM: the Theta multipliers of the segments */
+      double tau[JML_DMAX + 1];
+      long sg;
+      tau[0] = 1.0;
+      for (sg = 1; sg < ly->nseg; sg++)
+        tau[sg] = phi[JC_TAU (ly, ly->sky_j[pop], sg)];
+      return jml_pop_logp_sky (sp + JML_SPW * off, (long) st[ly->off_nsp + pop], ly->numpop, st[ly->off_mu],
+                               st[ly->off_inh], jc_value (ly, phi, pop), M, jc_ml_table (alpha),
+                               ly->mlscale, st[ly->off_lc], ly->nseg, ly->mlsegt, tau);
+    }
   const double g = ly->pop_slot[pop] >= 0 ? phi[ly->slot_param[ly->pop_slot[pop]]] : 0.0;
   return jml_pop_logp (sp + JML_SPW * off, (long) st[ly->off_nsp + pop], ly->numpop, st[ly->off_mu],
                        st[ly->off_inh], jc_value (ly, phi, pop), M, jc_ml_table (alpha),
@@ -5633,6 +5676,12 @@ jc_units_make (const jc_layout *ly, const boolean *active, jc_units *U)
           jc_units_dep (U, ly->nphi, ly->apar[pop], u);
           if (ly->pop_slot[pop] >= 0)
             jc_units_dep (U, ly->nphi, ly->slot_param[ly->pop_slot[pop]], u);
+          if (ly->sky_j[pop] >= 0)
+            {
+              long sg;
+              for (sg = 1; sg < ly->nseg; sg++)
+                jc_units_dep (U, ly->nphi, JC_TAU (ly, ly->sky_j[pop], sg), u);
+            }
         }
       return;
     }
@@ -6121,6 +6170,15 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
                 mlI[pop].mig_to[mlI[pop].r++] = from;
                 mlI[pop].mmax = world->bayes->maxparam[ly->rep[e]];
               }
+          if (ly->sky_j[pop] >= 0)
+            {   /* skyline=PARAM: the Theta multipliers inside the inner integral */
+              const long j = ly->sky_j[pop];
+              mlI[pop].nseg = ly->nseg;
+              mlI[pop].segt = ly->mlsegt;
+              mlI[pop].skytype = ly->sky_type[j];
+              mlI[pop].skya = ly->sky_a[j];
+              mlI[pop].skyb = ly->sky_b[j];
+            }
           if (ly->pop_slot[pop] >= 0)
             {   /* growth: integrated over its prior when free, else fixed */
               const long gp = ly->slot_param[ly->pop_slot[pop]];
@@ -6140,6 +6198,31 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
         }
       if (amin < 1.0)
         jml_table_init (amin, amax);
+      if (getenv ("MIGRATE_JML_SKYTEST") != NULL)
+        {   /* test only: Laplace vs Gauss-Hermite with skyline multipliers
+               (jml_skytest()), the first population's spells of the first
+               MIGRATE_JML_SKYN rows per locus, then stop */
+          const long nsmax = atol (getenv ("MIGRATE_JML_SKYTEST"));
+          const long nrows = getenv ("MIGRATE_JML_SKYN") ? atol (getenv ("MIGRATE_JML_SKYN")) : 20;
+          const double at = getenv ("MIGRATE_JML_SKYALPHA") ? atof (getenv ("MIGRATE_JML_SKYALPHA")) : 0.8;
+          long ll, si, ns;
+          for (ll = 0; ll < J->nl; ll++)
+            for (si = 0; si < J->L[ll].n && si < nrows; si++)
+              {
+                const double *st = J->L[ll].st + si * ly->nrow;
+                const double *sp = JC_SP (&J->L[ll], si);
+                for (ns = 2; ns <= nsmax && ns <= 8; ns++)
+                  {
+                    double out[3];
+                    jml_skytest (sp, (long) st[ly->off_nsp], st[ly->off_mu], st[ly->off_inh],
+                                 mlI[0].tlo, mlI[0].thi, jc_ml_table (at), ns, 1.0, out);
+                    printf ("SKYTEST locus %ld row %ld d %ld lap %.6f gh5 %.6f gh7 %.6f\n",
+                            ll, si, ns, out[0], out[1], out[2]);
+                  }
+                fflush (stdout);
+              }
+          exit (0);
+        }
     }
   /* per-sample normalizers and current terms */
   double total = 0.0;
