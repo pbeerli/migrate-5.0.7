@@ -2574,9 +2574,11 @@ static void append_dataondemand_item(char **buffer, long *bufsize, long *allocbu
 
 // Master side: builds and sends the whole locus's data (every population x
 // individual x sublocus the requesting worker's makevalues() will need) in
-// one reply. `tempstr` is "L <locus> <numsub> <allelenum_0> ... <allelenum_{numsub-1}>"
-// -- the per-sublocus allelenum list the worker already computed (see the
-// correctness note above for why the master must not recompute this itself).
+// one reply. `tempstr` is "L <locus> <numsub> <count>:<allelenum> ..." -- the
+// per-sublocus allelenum list the worker already computed, run-length coded
+// (a locus cut into many haplotyping subloci has hundreds of them, all equal;
+// one number each overflowed the SMALLBUFSIZE request, 2026-11-28). See the
+// correctness note above for why the master must not recompute this itself.
 void handle_locusdataondemand(int sender,int tag,char *tempstr, world_fmt *world, option_fmt * options, data_fmt *data)
 {
   long locus;
@@ -2588,7 +2590,7 @@ void handle_locusdataondemand(int sender,int tag,char *tempstr, world_fmt *world
   long sublocistart;
   long sublociend;
   long numsub;
-  long allelenum[SMALLBUFSIZE];
+  long *allelenum;
   char *buffer;
   long allocbufsize = LONGLINESIZE;
   long bufsize = 0;
@@ -2599,14 +2601,19 @@ void handle_locusdataondemand(int sender,int tag,char *tempstr, world_fmt *world
   p += consumed;
   sublocistart = data->sublocistarts[locus];
   sublociend   = data->sublocistarts[locus+1];
-  if (numsub != sublociend - sublocistart || numsub > SMALLBUFSIZE)
+  if (numsub != sublociend - sublocistart || numsub < 1)
     {
-      error("handle_locusdataondemand(): sublocus count mismatch or too large");
+      error("handle_locusdataondemand(): sublocus count mismatch");
     }
-  for (long xs = 0; xs < numsub; xs++)
+  allelenum = (long *) mycalloc ((size_t) numsub, sizeof (long));
+  for (long xs = 0; xs < numsub;)
     {
-      sscanf(p, "%li%n", &allelenum[xs], &consumed);
+      long cnt = 0, val = 0;
+      if (sscanf(p, "%li:%li%n", &cnt, &val, &consumed) != 2 || cnt < 1 || xs + cnt > numsub)
+	error("handle_locusdataondemand(): malformed sublocus run list");
       p += consumed;
+      while (cnt-- > 0)
+	allelenum[xs++] = val;
     }
   for (pop = 0; pop < data->numpop; pop++)
     {
@@ -2625,6 +2632,7 @@ void handle_locusdataondemand(int sender,int tag,char *tempstr, world_fmt *world
   MYMPISEND (&bufsize, 1, MPI_LONG, (MYINT) sender, (MYINT) tag, comm_world);
   MYMPISEND (buffer, bufsize, MPI_CHAR, (MYINT) sender, (MYINT) tag, comm_world);
   myfree(buffer);
+  myfree(allelenum);
 }
 
 // Worker side: sends the one "L <locus> ..." request and receives the one
@@ -2650,24 +2658,39 @@ void request_locus_data(long locus, world_fmt *world, data_fmt *data, option_fmt
   // SMALLBUFSIZE is a hard architectural limit here: mpi_runloci_master()'s
   // dispatch loop receives every incoming request (whatever its verb) into
   // one fixed SMALLBUFSIZE-sized buffer before looking at leadstr[0], so
-  // this request string -- "L <locus> <numsub>" plus one allelenum per
-  // sublocus -- must fit inside it. Comfortably true for realistic
-  // sublocus counts (a handful at most); fail loudly rather than silently
-  // truncate (and thereby corrupt the request) if that ever stops holding.
+  // this request string -- "L <locus> <numsub>" plus the per-sublocus
+  // allelenums as runs "<count>:<allelenum>" -- must fit inside it. The runs
+  // keep it short for any number of subloci of one data type (haplotyping
+  // blocks give hundreds); fail loudly rather than truncate if the types
+  // alternate too often.
   pos += mysnprintf(p1+pos, SMALLBUFSIZE-pos, "L %li %li", locus, numsub);
-  for (sublocus = sublocistart; sublocus < sublociend; sublocus++)
-    {
-      mutationmodel_fmt *s = &world->mutationmodels[sublocus];
-      long allelenum;
-      if (s->datatype == 0)
-	s->datatype = world->options->datatype;
-      allelenum = strchr(SEQUENCETYPES, s->datatype) ? 0 : 1;
-      if (pos + 20 >= SMALLBUFSIZE)
-	{
-	  error("request_locus_data(): too many subloci for one SMALLBUFSIZE-limited request");
-	}
-      pos += mysnprintf(p1+pos, SMALLBUFSIZE-pos, " %li", allelenum);
-    }
+  {
+    long run = 0, runval = -1;
+    for (sublocus = sublocistart; sublocus <= sublociend; sublocus++)
+      {
+	long allelenum = -1;
+	if (sublocus < sublociend)
+	  {
+	    mutationmodel_fmt *s = &world->mutationmodels[sublocus];
+	    if (s->datatype == 0)
+	      s->datatype = world->options->datatype;
+	    allelenum = strchr(SEQUENCETYPES, s->datatype) ? 0 : 1;
+	    if (allelenum == runval)
+	      {
+		run++;
+		continue;
+	      }
+	  }
+	if (run > 0)
+	  {
+	    if (pos + 44 >= SMALLBUFSIZE)
+	      error("request_locus_data(): too many sublocus data-type changes for one SMALLBUFSIZE-limited request");
+	    pos += mysnprintf(p1+pos, SMALLBUFSIZE-pos, " %li:%li", run, runval);
+	  }
+	run = 1;
+	runval = allelenum;
+      }
+  }
   MYMPISEND (p1, SMALLBUFSIZE, MPI_CHAR, (MYINT) MASTER, (MYINT) tag, comm_world);
   MYMPIRECV (&bufsize, ONE, MPI_LONG, MASTER, (MYINT) tag, comm_world, &status);
   buffer = (char *) mycalloc (bufsize > 0 ? bufsize : 1, sizeof (char));
