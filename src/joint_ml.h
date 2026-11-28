@@ -22,12 +22,15 @@ extern void jml_alpha_free (jml_alpha *A);
 extern double jml_logS (const jml_alpha *A, double lu);
 extern double jml_logf (const jml_alpha *A, double lu);
 
+/* doubles per spell: code, dt (log dt once prepared), start age */
+#define JML_SPW 3
+
 /* spell code ((k * numpop + pop) * (numpop + 2) + kind), see mlh_spells() */
 #define JML_KIND(code, numpop) ((long) (code) % ((numpop) + 2))
 #define JML_POP(code, numpop) (((long) (code) / ((numpop) + 2)) % (numpop))
 #define JML_K(code, numpop) (((long) (code) / ((numpop) + 2)) / (numpop))
 
-/* prepared spells (jml_spells_prepare()): code k * 8 + kind, log dt */
+/* prepared spells (jml_spells_prepare()): code k * 8 + kind, log dt, start */
 #define JML_PK(code) (((long) (code)) >> 3)
 #define JML_PKIND(code) (((long) (code)) & 7)
 
@@ -35,10 +38,14 @@ extern double jml_logf (const jml_alpha *A, double lu);
 extern void jml_spells_prepare (double *sp, long n, long numpop);
 
 /* log p(spells of one population | theta, M[j] (a lineage moving to j),
-   alpha), the prepared spells sp[0..2n) of that population; scale, lc: the
-   clock's time scale (mittag-leffler-scale; lc log sites of the locus) */
+   alpha, growth g), the prepared spells sp[0..JML_SPW n) of that
+   population; scale, lc: the clock's time scale (mittag-leffler-scale; lc
+   log sites of the locus). With growth (g != 0) only the INVARIANT scale:
+   the clock runs u = int lambda(s) ds, lambda(s) = k(k-1)/(mu inh Theta)
+   e^{g s} + k M_tot / mu (mlh_u_scaled()) */
 extern double jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
-                            double theta, const double *M, const jml_alpha *A, int scale, double lc);
+                            double theta, const double *M, const jml_alpha *A, int scale, double lc,
+                            double g);
 
 /* one population's inner integral at fixed alpha over Theta (prior given by
    logprior on [tlo, thi]) and its r free immigration rates, each U(0, mmax)
@@ -51,12 +58,18 @@ typedef struct
   long r;
   long mig_to[8];
   double mmax;
-  double y[2];      /* warm start (logit coordinates) */
+  double y[3];      /* warm start (logit coordinates) */
   int started;
+  /* growth (INVARIANT scale): the rate g of the population, integrated over
+     [glo, ghi] with glogprior when grow, else fixed at gfix */
+  int grow;
+  double glo, ghi, gfix;
+  double (*glogprior) (void *ctx, double g);
+  void *gctx;
 } jml_inner;
 
 extern double jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
-                             double inh, const jml_alpha *A, int scale, double lc, jml_inner *I);
+                             double inh, const jml_alpha *A, int scale, double lc, jml_inner *inner);
 
 /* Gauss-Legendre nodes for the alpha integral */
 #define JML_NALPHA 24
