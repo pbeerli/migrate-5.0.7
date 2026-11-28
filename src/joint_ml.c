@@ -345,7 +345,8 @@ jml_logf (const jml_alpha *A, double lu)
 /// the log sites of the locus for ML_SCALE_LOCUS), as mlh_rate().
 double
 jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
-              double theta, const double *M, const jml_alpha *A, int scale, double lc)
+              double theta, const double *M, const jml_alpha *A, int scale, double lc,
+              double g)
 {
   double mtot = 0.0, v = 0.0, lrate[3 + 2];
   long i, j, lastk = -1;
@@ -361,11 +362,37 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
   const double mrate = mtot / mu;
   const double a = A->alpha, ia = 1.0 / a;
   lrate[1] = log (2.0 * cpair);
+  if (g != 0.0)
+    {   /* growth (INVARIANT scale): u from the spell's start a0 and length */
+      for (i = 0; i < n; i++)
+        {
+          const long kind = JML_PKIND (sp[JML_SPW * i]);
+          const double k = (double) JML_PK (sp[JML_SPW * i]);
+          const double dt = exp (sp[JML_SPW * i + 1]), a0 = sp[JML_SPW * i + 2];
+          const double u = (k > 1.0 ? k * (k - 1.0) * cpair * exp (g * a0) * expm1 (g * dt) / g : 0.0) + k * mrate * dt;
+          if (kind >= 2 && lrate[kind] == -HUGE_VAL)
+            return -HUGE_VAL;
+          if (!(u > 0.0))
+            {
+              if (kind > 0)
+                return -HUGE_VAL;
+              continue;
+            }
+          const double lr = kind > 0 ? lrate[kind] + (kind == 1 ? g * (a0 + dt) : 0.0) : 0.0;
+          if (A->one)
+            v += lr - u;
+          else if (kind == 0)
+            v += jml_logS (A, log (u));
+          else
+            v += jml_logf (A, log (u)) + lr;
+        }
+      return v;
+    }
   for (i = 0; i < n; i++)
     {
-      const long kind = JML_PKIND (sp[2 * i]);
-      const long kk = JML_PK (sp[2 * i]);
-      const double ldt = sp[2 * i + 1];
+      const long kind = JML_PKIND (sp[JML_SPW * i]);
+      const long kk = JML_PK (sp[JML_SPW * i]);
+      const double ldt = sp[JML_SPW * i + 1];
       if (kk != lastk)
         {
           const double k = (double) kk;
@@ -412,23 +439,22 @@ jml_spells_prepare (double *sp, long n, long numpop)
 {
   long i;
   for (i = 0; i < n; i++)   /* a tie (dt = 0) would make an event density infinite for alpha < 1 */
-    sp[2 * i + 1] = log (sp[2 * i + 1] > 1e-300 ? sp[2 * i + 1] : 1e-300);
+    sp[JML_SPW * i + 1] = log (sp[JML_SPW * i + 1] > 1e-300 ? sp[JML_SPW * i + 1] : 1e-300);
   /* code = ((k numpop + pop)(numpop + 2) + kind): sort by (pop, k) */
-  double *key = (double *) mycalloc ((size_t) (3 * (n > 0 ? n : 1)), sizeof (double));
+  double *key = (double *) mycalloc ((size_t) ((JML_SPW + 1) * (n > 0 ? n : 1)), sizeof (double));
   for (i = 0; i < n; i++)
     {
-      const long code = (long) sp[2 * i];
+      const long code = (long) sp[JML_SPW * i];
       const long pop = JML_POP (code, numpop), k = JML_K (code, numpop);
-      key[3 * i] = (double) pop * 1e9 + (double) k;
-      key[3 * i + 1] = sp[2 * i];
-      key[3 * i + 2] = sp[2 * i + 1];
+      key[(JML_SPW + 1) * i] = (double) pop * 1e9 + (double) k;
+      memcpy (key + (JML_SPW + 1) * i + 1, sp + JML_SPW * i, JML_SPW * sizeof (double));
     }
-  qsort (key, (size_t) n, 3 * sizeof (double), jml_spcmp);
+  qsort (key, (size_t) n, (JML_SPW + 1) * sizeof (double), jml_spcmp);
   for (i = 0; i < n; i++)
     {
-      const long code = (long) key[3 * i + 1];
-      sp[2 * i] = (double) (JML_K (code, numpop) * 8 + JML_KIND (code, numpop));
-      sp[2 * i + 1] = key[3 * i + 2];
+      const long code = (long) key[(JML_SPW + 1) * i + 1];
+      memcpy (sp + JML_SPW * i, key + (JML_SPW + 1) * i + 1, JML_SPW * sizeof (double));
+      sp[JML_SPW * i] = (double) (JML_K (code, numpop) * 8 + JML_KIND (code, numpop));
     }
   myfree (key);
 }
@@ -553,7 +579,327 @@ jml_h (jml_ctx *c, const double *y)
     }
   if (v == -HUGE_VAL)
     return v;
-  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc);
+  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc, I->gfix);
+}
+
+/* test switches: MIGRATE_JML_LAPCHECK=1 records, per dimension, the
+   difference between the Laplace approximation (the 1-node rule at the
+   same mode and Hessian) and the Gauss-Hermite value; MIGRATE_JML_LAPLACE=1
+   returns the Laplace value instead */
+static double
+jml_lapstat (long d, double gh, double lap)
+{
+  static long n[4];
+  static double sum[4], sabs[4], mx[4];
+  static int on = -1, use = -1;
+  if (on < 0)
+    {
+      on = getenv ("MIGRATE_JML_LAPCHECK") != NULL && atol (getenv ("MIGRATE_JML_LAPCHECK")) == 1;
+      use = getenv ("MIGRATE_JML_LAPLACE") != NULL && atol (getenv ("MIGRATE_JML_LAPLACE")) == 1;
+    }
+  if (on && isfinite (gh) && isfinite (lap) && d >= 1 && d <= 3)
+    {
+      const double x = lap - gh;
+      n[d]++;
+      sum[d] += x;
+      sabs[d] += fabs (x);
+      if (fabs (x) > mx[d])
+        mx[d] = fabs (x);
+      if (n[d] % 2000 == 0)
+        fprintf (stderr, "JML_LAPCHECK d=%ld n=%ld mean(lap-gh) %.4g mean|lap-gh| %.4g max|lap-gh| %.4g\n",
+                 d, n[d], sum[d] / n[d], sabs[d] / n[d], mx[d]);
+    }
+  return use ? lap : gh;
+}
+
+/* ---- growth: the inner integral over (Theta, M_tot, g) ----
+   coordinates y = (logit Theta, [logit M_tot / (r mmax)], logit g), the
+   same Newton mode search and adaptive Gauss-Hermite rule as the
+   two-dimensional case, written for any d <= 3 */
+#define JML_GHG 7         /* Gauss-Hermite nodes per dimension with growth */
+static double
+jml_hg (jml_ctx *c, const double *y, long d)
+{
+  jml_inner *I = c->I;
+  const double th = I->tlo + (I->thi - I->tlo) * jml_sig (y[0]);
+  double v = jml_logsig (y[0]) + jml_logsig (-y[0]) + log (I->thi - I->tlo) + I->logprior (I->ctx, th);
+  long j;
+  const double yg = y[d - 1];
+  const double g = I->glo + (I->ghi - I->glo) * jml_sig (yg);
+  v += jml_logsig (yg) + jml_logsig (-yg) + log (I->ghi - I->glo) + I->glogprior (I->gctx, g);
+  for (j = 0; j < c->numpop; j++)
+    c->M[j] = 0.0;
+  if (I->r > 0)
+    {
+      const double span = (double) I->r * I->mmax;
+      const double mt = span * jml_sig (y[1]);
+      if (!(mt > 0.0))
+        return -HUGE_VAL;
+      c->M[I->mig_to[0]] = mt;
+      v += jml_logsig (y[1]) + jml_logsig (-y[1]) + log (span)
+        + (double) (I->r - 1) * log (mt) + jml_logD (I->r, c->m, I->mmax / mt)
+        - (double) I->r * log (I->mmax);
+    }
+  if (v == -HUGE_VAL || !isfinite (v))
+    return -HUGE_VAL;
+  /* g = 0 exactly: the plain density (the growth form divides by g) */
+  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
+                           fabs (g) > 1e-12 ? g : 1e-12);
+}
+
+/* Cholesky of a symmetric positive definite d x d matrix (row major), FALSE
+   when it is not */
+static int
+jml_chol (const double *A, long d, double *L)
+{
+  long i, j, k;
+  for (i = 0; i < d * d; i++)
+    L[i] = 0.0;
+  for (i = 0; i < d; i++)
+    for (j = 0; j <= i; j++)
+      {
+        double s = A[i * d + j];
+        for (k = 0; k < j; k++)
+          s -= L[i * d + k] * L[j * d + k];
+        if (i == j)
+          {
+            if (!(s > 0.0))
+              return 0;
+            L[i * d + i] = sqrt (s);
+          }
+        else
+          L[i * d + j] = s / L[j * d + j];
+      }
+  return 1;
+}
+
+/* gradient and Hessian by central differences */
+static void
+jml_gradhess (jml_ctx *c, const double *y, long d, double h0, double hd, double *gr, double *H)
+{
+  long q, r;
+  double yy[3];
+  for (q = 0; q < d; q++)
+    {
+      memcpy (yy, y, sizeof (double) * (size_t) d);
+      yy[q] = y[q] + hd;
+      const double fp = jml_hg (c, yy, d);
+      yy[q] = y[q] - hd;
+      const double fm = jml_hg (c, yy, d);
+      gr[q] = (fp - fm) / (2.0 * hd);
+      H[q * d + q] = (fp - 2.0 * h0 + fm) / (hd * hd);
+    }
+  for (q = 0; q < d; q++)
+    for (r = q + 1; r < d; r++)
+      {
+        double f[4];
+        long s;
+        for (s = 0; s < 4; s++)
+          {
+            memcpy (yy, y, sizeof (double) * (size_t) d);
+            yy[q] += (s & 1) ? -hd : hd;
+            yy[r] += (s & 2) ? -hd : hd;
+            f[s] = jml_hg (c, yy, d);
+          }
+        /* f(++) - f(-+) - f(+-) + f(--) */
+        H[q * d + r] = H[r * d + q] = (f[0] - f[1] - f[2] + f[3]) / (4.0 * hd * hd);
+      }
+}
+
+/* -H made positive definite by a diagonal shift, into A */
+static void
+jml_posdef (const double *H, long d, double *A, double *L)
+{
+  double shift = 0.0;
+  long i, it;
+  for (it = 0; it < 60; it++)
+    {
+      for (i = 0; i < d * d; i++)
+        A[i] = -H[i];
+      for (i = 0; i < d; i++)
+        A[i * d + i] += shift;
+      if (jml_chol (A, d, L))
+        return;
+      shift = shift > 0.0 ? 4.0 * shift : 1e-8;
+    }
+  for (i = 0; i < d * d; i++)
+    A[i] = (i % (d + 1) == 0) ? 1.0 : 0.0;
+  jml_chol (A, d, L);
+}
+
+static double
+jml_inner_grow (jml_ctx *c)
+{
+  jml_inner *I = c->I;
+  const long d = I->r > 0 ? 3 : 2;
+  double y[3], gr[3], H[9], A[9], L[9], Ci[9], LC[9];
+  long i, j, it, q;
+  static double ghx[JML_GHG], ghw[JML_GHG];
+  static int ghinit = 0;
+  if (!ghinit)
+    {   /* 7-point Gauss-Hermite */
+      const double x7[4] = {0.0, 0.816287882858964663, 1.673551628767471446, 2.651961356835233492};
+      const double w7[4] = {0.810264617556807327, 0.425607252610127800, 0.0545155828191270306,
+                            0.000971781245099519154};
+      ghx[3] = x7[0];
+      ghw[3] = w7[0];
+      for (q = 1; q < 4; q++)
+        {
+          ghx[3 + q] = x7[q];
+          ghx[3 - q] = -x7[q];
+          ghw[3 + q] = ghw[3 - q] = w7[q];
+        }
+      ghinit = 1;
+    }
+  if (!I->started)
+    {   /* coarse search: Theta and M as without growth, g at the middle,
+           then g alone */
+      double best = -HUGE_VAL, z[3];
+      for (i = 0; i < 25; i++)
+        for (j = 0; j < (d == 3 ? 25 : 1); j++)
+          {
+            z[0] = -12.0 + (double) i;
+            if (d == 3)
+              z[1] = -14.0 + (double) j;
+            z[d - 1] = 0.0;
+            const double v = jml_hg (c, z, d);
+            if (v > best)
+              {
+                best = v;
+                memcpy (I->y, z, sizeof (double) * (size_t) d);
+              }
+          }
+      memcpy (z, I->y, sizeof (double) * (size_t) d);
+      for (i = 0; i < 25; i++)
+        {
+          z[d - 1] = -12.0 + (double) i;
+          const double v = jml_hg (c, z, d);
+          if (v > best)
+            {
+              best = v;
+              I->y[d - 1] = z[d - 1];
+            }
+        }
+      I->started = 1;
+    }
+  memcpy (y, I->y, sizeof (double) * (size_t) d);
+  const double hd = 1e-3;
+  double h0 = jml_hg (c, y, d);
+  for (it = 0; it < 60; it++)
+    {
+      double step[3];
+      jml_gradhess (c, y, d, h0, hd, gr, H);
+      jml_posdef (H, d, A, L);
+      /* step = A^-1 g: forward and back substitution */
+      double tmp[3];
+      for (i = 0; i < d; i++)
+        {
+          double s = gr[i];
+          for (j = 0; j < i; j++)
+            s -= L[i * d + j] * tmp[j];
+          tmp[i] = s / L[i * d + i];
+        }
+      for (i = d - 1; i >= 0; i--)
+        {
+          double s = tmp[i];
+          for (j = i + 1; j < d; j++)
+            s -= L[j * d + i] * step[j];
+          step[i] = s / L[i * d + i];
+        }
+      double sz = 0.0;
+      for (q = 0; q < d; q++)
+        {
+          if (step[q] > 2.0) step[q] = 2.0;
+          if (step[q] < -2.0) step[q] = -2.0;
+          sz += fabs (step[q]);
+        }
+      double lam = 1.0, hn = -HUGE_VAL, yn[3];
+      for (q = 0; q < 30; q++)
+        {
+          for (i = 0; i < d; i++)
+            yn[i] = y[i] + lam * step[i];
+          hn = jml_hg (c, yn, d);
+          if (hn >= h0)
+            {
+              memcpy (y, yn, sizeof (double) * (size_t) d);
+              break;
+            }
+          lam *= 0.5;
+        }
+      const double gain = hn - h0;
+      if (hn >= h0)
+        h0 = hn;
+      if (sz < 1e-6 || (gain >= 0.0 && gain < 1e-10) || q == 30)
+        break;
+    }
+  jml_gradhess (c, y, d, h0, hd, gr, H);
+  memcpy (I->y, y, sizeof (double) * (size_t) d);
+  jml_posdef (H, d, A, L);
+  /* C = A^-1 from L (A = L L^T), then its Cholesky factor LC */
+  for (j = 0; j < d; j++)
+    {
+      double e[3] = {0.0, 0.0, 0.0}, t[3], x[3];
+      e[j] = 1.0;
+      for (i = 0; i < d; i++)
+        {
+          double s = e[i];
+          for (q = 0; q < i; q++)
+            s -= L[i * d + q] * t[q];
+          t[i] = s / L[i * d + i];
+        }
+      for (i = d - 1; i >= 0; i--)
+        {
+          double s = t[i];
+          for (q = i + 1; q < d; q++)
+            s -= L[q * d + i] * x[q];
+          x[i] = s / L[i * d + i];
+        }
+      for (i = 0; i < d; i++)
+        Ci[i * d + j] = x[i];
+    }
+  for (i = 0; i < d; i++)
+    for (j = 0; j < i; j++)
+      Ci[i * d + j] = Ci[j * d + i] = 0.5 * (Ci[i * d + j] + Ci[j * d + i]);
+  if (!jml_chol (Ci, d, LC))
+    return -HUGE_VAL;
+  double ldet = 0.0;
+  for (i = 0; i < d; i++)
+    ldet += log (LC[i * d + i]);
+  /* adaptive Gauss-Hermite over JML_GHG^d nodes */
+  const long nn = d == 3 ? JML_GHG * JML_GHG * JML_GHG : JML_GHG * JML_GHG;
+  double *vals = (double *) mycalloc ((size_t) nn, sizeof (double));
+  double mx = -HUGE_VAL, sum = 0.0;
+  long idx;
+  for (idx = 0; idx < nn; idx++)
+    {
+      long ii[3] = {idx % JML_GHG, (idx / JML_GHG) % JML_GHG, (idx / (JML_GHG * JML_GHG)) % JML_GHG};
+      double x[3], z[3], v = 0.0;
+      for (i = 0; i < d; i++)
+        {
+          x[i] = M_SQRT2 * ghx[ii[i]];
+          v += log (ghw[ii[i]]) + ghx[ii[i]] * ghx[ii[i]];
+        }
+      for (i = 0; i < d; i++)
+        {
+          z[i] = y[i];
+          for (j = 0; j <= i; j++)
+            z[i] += LC[i * d + j] * x[j];
+        }
+      v += jml_hg (c, z, d);
+      vals[idx] = v;
+      if (v > mx)
+        mx = v;
+    }
+  if (mx == -HUGE_VAL)
+    {
+      myfree (vals);
+      return -HUGE_VAL;
+    }
+  for (idx = 0; idx < nn; idx++)
+    sum += exp (vals[idx] - mx);
+  myfree (vals);
+  return jml_lapstat (d, mx + log (sum) + ldet + 0.5 * (double) d * LOG2,
+                      h0 + ldet + 0.5 * (double) d * log (2.0 * PI));
 }
 
 /// log of one population's inner integral at fixed alpha
@@ -596,19 +942,25 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
   c.A = A;
   c.I = I;
   c.M = (double *) mycalloc ((size_t) numpop, sizeof (double));
-  c.spr = (double *) mycalloc ((size_t) (2 * (n > 0 ? n : 1)), sizeof (double));
+  c.spr = (double *) mycalloc ((size_t) (JML_SPW * (n > 0 ? n : 1)), sizeof (double));
   for (i = 0; i < n; i++)
     {
-      long kind = JML_PKIND (sp[2 * i]);
-      c.spr[2 * i] = sp[2 * i];
-      c.spr[2 * i + 1] = sp[2 * i + 1];
+      long kind = JML_PKIND (sp[JML_SPW * i]);
+      memcpy (c.spr + JML_SPW * i, sp + JML_SPW * i, JML_SPW * sizeof (double));
       if (kind >= 2)
         {
           for (q = 0; q < I->r; q++)
             if (I->mig_to[q] == kind - 2)
               c.m[q < 2 ? q : 1] += 1;
-          c.spr[2 * i] += (double) (I->mig_to[0] - (kind - 2));
+          c.spr[JML_SPW * i] += (double) (I->mig_to[0] - (kind - 2));
         }
+    }
+  if (I->grow)
+    {
+      const double v = jml_inner_grow (&c);
+      myfree (c.M);
+      myfree (c.spr);
+      return v;
     }
   /* mode: Newton in y with central differences, from the warm start (or a
      coarse search the first time) */
@@ -794,7 +1146,11 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
       sum += exp (vals[i * JML_GH + j] - mx);
   myfree (c.M);
   myfree (c.spr);
-  return mx + log (sum) + log (L[0]) + (d == 2 ? log (L[3]) : 0.0) + 0.5 * (double) d * LOG2;
+  {
+    const double ld = log (L[0]) + (d == 2 ? log (L[3]) : 0.0);
+    return jml_lapstat (d, mx + log (sum) + ld + 0.5 * (double) d * LOG2,
+                        h0 + ld + 0.5 * (double) d * log (2.0 * PI));
+  }
 }
 
 /// Gauss-Legendre: 3 panels of 8 nodes on [amin, amax]

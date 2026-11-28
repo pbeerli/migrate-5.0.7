@@ -53,6 +53,7 @@
 #include "options.h"
 #include "mittag_leffler.h"
 #include "mlf_hastings.h"
+#include "joint_ml.h"
 #include "world.h"
 #include "speciate.h"
 #include "bayes.h"
@@ -755,11 +756,13 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
 }
 
 /* ---- spells of the current genealogy for the joint combination
-   (joint_ml.c): the same traversal as mlh_logp_perpop() without growth and
-   skyline segments. Each spell is two doubles: an integer code
+   (joint_ml.c): the same traversal as mlh_logp_perpop() without skyline
+   segments. Each spell is JML_SPW (3) doubles: an integer code
    ((k * numpop + pop) * (numpop + 2) + kind), kind 0 censored, 1
-   coalescence, 2 + j migration of a lineage of pop to j (backwards), and
-   its length dt. Spells are sorted by population (stable). ---- */
+   coalescence, 2 + j migration of a lineage of pop to j (backwards), its
+   length dt and its start (the age where it begins; with growth the
+   coalescence rate depends on it). Spells are sorted by population
+   (stable). ---- */
 long mlh_spells(world_fmt *world, double **buf, long *alloc)
 {
   static mlh_list L;
@@ -771,7 +774,7 @@ long mlh_spells(world_fmt *world, double **buf, long *alloc)
   mlh_from_tl(&L, world->treetimes, -1.0, numpop);
   for (pop = 0; pop < numpop; pop++)
     a[pop] = (L.n > 0) ? L.ev[0].age : 0.0;
-  tmp = (double *) mycalloc((size_t) (4 * (L.n + 1) * (numpop + 1)), sizeof(double));
+  tmp = (double *) mycalloc((size_t) (JML_SPW * 2 * (L.n + 1) * (numpop + 1)), sizeof(double));
   for (i = 0; i < L.n; i++)
     {
       const mlh_event *e = &L.ev[i];
@@ -782,8 +785,9 @@ long mlh_spells(world_fmt *world, double **buf, long *alloc)
         {
           const long kind = (e->type == 'c') ? 1 : 2 + e->above;
           x = e->below;
-          tmp[2 * n] = ((double) kb[x] * numpop + x) * np2 + kind;
-          tmp[2 * n + 1] = e->age - a[x];
+          tmp[JML_SPW * n] = ((double) kb[x] * numpop + x) * np2 + kind;
+          tmp[JML_SPW * n + 1] = e->age - a[x];
+          tmp[JML_SPW * n + 2] = a[x];
           n++;
           a[x] = e->age;
         }
@@ -793,25 +797,25 @@ long mlh_spells(world_fmt *world, double **buf, long *alloc)
             continue;
           if (ka != NULL && kb[pop] > 0)   /* censored */
             {
-              tmp[2 * n] = ((double) kb[pop] * numpop + pop) * np2;
-              tmp[2 * n + 1] = e->age - a[pop];
+              tmp[JML_SPW * n] = ((double) kb[pop] * numpop + pop) * np2;
+              tmp[JML_SPW * n + 1] = e->age - a[pop];
+              tmp[JML_SPW * n + 2] = a[pop];
               n++;
             }
           a[pop] = e->age;
         }
     }
-  if (*alloc < 2 * n)
+  if (*alloc < JML_SPW * n)
     {
-      *alloc = 2 * n + 64;
+      *alloc = JML_SPW * n + 64;
       *buf = (double *) myrealloc(*buf, (size_t) *alloc * sizeof(double));
     }
   q = 0;
   for (pass = 0; pass < numpop; pass++)
     for (i = 0; i < n; i++)
-      if (((long) (tmp[2 * i] / np2)) % numpop == pass)
+      if (((long) (tmp[JML_SPW * i] / np2)) % numpop == pass)
         {
-          (*buf)[2 * q] = tmp[2 * i];
-          (*buf)[2 * q + 1] = tmp[2 * i + 1];
+          memcpy(*buf + JML_SPW * q, tmp + JML_SPW * i, JML_SPW * sizeof(double));
           q++;
         }
   myfree(tmp);
@@ -820,7 +824,8 @@ long mlh_spells(world_fmt *world, double **buf, long *alloc)
 }
 
 /* log p(G|params) from the spells with the run's own Mittag-Leffler
-   functions: equals mlh_probg_treetimes() (a check of the spells) */
+   functions: equals mlh_probg_treetimes() (a check of the spells; with
+   growth as mlh_logp_perpop(), from the spell's start) */
 double mlh_spells_logp(world_fmt *world, const double *sp, long n)
 {
   const long numpop = world->numpop;
@@ -829,13 +834,29 @@ double mlh_spells_logp(world_fmt *world, const double *sp, long n)
   long i;
   for (i = 0; i < n; i++)
     {
-      const long code = (long) sp[2 * i];
+      const long code = (long) sp[JML_SPW * i];
       const long kind = code % np2;
       const long pop = (code / np2) % numpop;
       const long k = (code / np2) / numpop;
-      const double dt = sp[2 * i + 1];
+      const double dt = sp[JML_SPW * i + 1], a0 = sp[JML_SPW * i + 2];
       const double alpha = mlh_alpha(world, pop);
       const double lam = mlh_lambda(world, pop, k);
+      const double g = mlh_growth(world, pop);
+      if (g != 0.0 && k > 1)
+        {
+          const double A = k * (k - 1) * mlh_pairrate(world, pop) / 2.0, B = k * mlh_migtotal(world, pop);
+          const double u = mlh_u_scaled(world, A, B, g, alpha, a0, a0 + dt);
+          if (kind == 0)
+            logp += mlh_logS_u(u, alpha);
+          else
+            {
+              const double lam_end = A * exp(g * (a0 + dt)) + B;
+              const double rate = (kind == 1) ? mlh_pairrate(world, pop) * exp(g * (a0 + dt))
+                : mlh_migrate(world, kind - 2, pop);
+              logp += mlh_logf_u(u, mlh_rate(world, lam_end, alpha), alpha) - log(lam_end) + log(rate);
+            }
+          continue;
+        }
       if (kind == 0)
         logp += mlh_logS(mlh_rate(world, lam, alpha), alpha, dt);
       else

@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+November 28  Migrate 6.1.116 Joint combination: sharp splits with gated migration into a
+             population that is not a daughter of the split (e.g. into the
+             ancestor) use the exact sharp terms (before: a narrow spike, Joint D
+             wrong). Mittag-Leffler alpha in the joint also with splits (normal,
+             exponential, tied, splitstd-cv) and with growth (INVARIANT scale).
 November 28  Migrate 6.1.115 Joint combination: sharp splits with skyline segments also with
              growth; gated migration with a shared M (letters, s, m) or any prior;
              xNm with growth in the target, gated xNm, and xNm with skyline

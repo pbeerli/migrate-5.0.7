@@ -250,6 +250,7 @@ typedef struct
    its end and the lineage count of every population */
 #define JC_SH_SPLIT(k) (4 + 5 * (k))
 #define JC_SH_TL(ly) (4 + 5 * (ly)->nsplit)
+#define JC_SH_S0(ly) (JC_SH_TL (ly) + JC_SHARPMAXI * (1 + (ly)->numpop))   /* per population: lineage time below the timeline */
 
 /* phi index of tau_s (s >= 1) of free entry j */
 #define JC_TAU(ly, j, s) ((ly)->np + (j) * ((ly)->nseg - 1) + (s) - 1)
@@ -330,6 +331,19 @@ jc_rate_shared (world_fmt *world)
       || world->has_growth || world->timeelements > 2 || getenv ("MIGRATE_JC_NORATE") != NULL)
     return FALSE;
   return world->bayes->maxparam[p] > world->bayes->minparam[p] && world->bayes->maxparam[p] > 0.0;
+}
+
+/* gated entry p: is its receiving population a daughter of its gating
+   split's time (the split or its tied group)? */
+static boolean
+jc_gate_same (const jc_layout *ly, long p)
+{
+  long from, to, q;
+  m2mm (p, ly->numpop, &from, &to);
+  for (q = 0; q < ly->nsplit; q++)
+    if (ly->split_to[q] == to && ly->split_rep[q] == ly->split_rep[ly->gate_k[p]])
+      return TRUE;
+  return FALSE;
 }
 
 static void
@@ -657,8 +671,10 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
      growth moves the growth-weighted integrals, and gated migration into a
      daughter of the same split time is an ordinary entry (below); skyline
      segments move the per-segment statistics (with growth the per-segment
-     growth integrals, growth restarted at each segment start). Not
-     with Mittag-Leffler or other gated entries.
+     growth integrals, growth restarted at each segment start); other gated
+     entries keep their gate, their exposure (the receiving population's
+     lineage time below the split time) moves with the crossings. Not with
+     Mittag-Leffler.
      MIGRATE_JC_SHARP=0 turns it off; MIGRATE_JC_SHARPCHECK=1 checks the
      terms against the sampler's p(G|params). */
   ly->sharp_par = (long *) mycalloc ((size_t) (ly->nsplit + 1), sizeof (long));
@@ -677,20 +693,13 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
      an entry whose receiving population is a daughter of the same split time
      (the gating split's tied group) is exposed over all of that
      population's lineage time: an ordinary migration entry. Other gated
-     entries keep the sharp terms off */
+     entries stay gated (MIGRATE_JC_SHARPGATE=0: the sharp terms off with
+     them, as before 7.0.140) */
   boolean gates_ok = TRUE;
   for (p = 0; p < world->numpop2 && ly->ngate > 0; p++)
-    if (ly->gate_k[p] >= 0)
-      {
-        long from, to, q;
-        boolean same = FALSE;
-        m2mm (p, numpop, &from, &to);
-        for (q = 0; q < ly->nsplit; q++)
-          if (ly->split_to[q] == to && ly->split_rep[q] == ly->split_rep[ly->gate_k[p]])
-            same = TRUE;
-        if (!same)
-          gates_ok = FALSE;
-      }
+    if (ly->gate_k[p] >= 0 && !jc_gate_same (ly, p))
+      gates_ok = world->numpop2 <= JC_SHMAX
+        && !(getenv ("MIGRATE_JC_SHARPGATE") != NULL && atol (getenv ("MIGRATE_JC_SHARPGATE")) == 0);
   if (!ly->rb && ly->nsplit >= 1 && !ly->ml && gates_ok
       && (ly->nseg == 1 || (ly->nseg <= JC_MAXSEGCUT && ly->nseg * numpop <= JC_SHMAX))
       && world->species_model_dist == NORMAL_DIST
@@ -709,8 +718,8 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
           ly->rb = TRUE;
           for (s = 0; s < ly->nsplit; s++)
             ly->rb_ok[s] = TRUE;
-          for (p = 0; p < world->numpop2; p++)   /* the gates become ordinary entries */
-            if (ly->gate_k[p] >= 0)
+          for (p = 0; p < world->numpop2; p++)   /* these gates become ordinary entries */
+            if (ly->gate_k[p] >= 0 && jc_gate_same (ly, p))
               {
                 ly->gate_k[p] = -1;
                 ly->ngate--;
@@ -721,7 +730,7 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
     {
       jc_rb_normal = world->species_model_dist == NORMAL_DIST;
       ly->off_R = ly->nrow;
-      ly->rbw = ly->sharp ? JC_SH_TL (ly) + JC_SHARPMAXI * (1 + numpop) : JC_RBW;
+      ly->rbw = ly->sharp ? JC_SH_S0 (ly) + numpop : JC_RBW;
       ly->nrow += ly->rbw;
     }
   ly->off_mu = ly->nrow;
@@ -889,6 +898,51 @@ jc_gate_table (const jc_layout *ly, const double *st, double mu, double th, cons
       }
 }
 
+/* sharp splits (jc_sharp_nest()): the split times of the moved row the
+   normalizer integrates; its gated M integrals at these times */
+static const double *jc_sharp_cur = NULL;
+
+static double
+jc_gate_at (const jc_layout *ly, const double *st, double mu, double th, const double *tgrid,
+            const double *tpri)
+{
+  long e, f, q, from, to;
+  double lz = 0.0;
+  for (e = ly->numpop; e < ly->numpop2; e++)
+    if (ly->gate_k[e] >= 0 && jc_gate_first (ly, e) == e)
+      {
+        const long p = ly->rep[e];
+        double m = 0.0, sv = 0.0;
+        for (f = ly->numpop; f < ly->numpop2; f++)
+          if (ly->rep[f] == p && !ly->mzero[f])
+            {
+              m += ly->mslot[f] >= 0 ? st[ly->off_m + ly->mslot[f]] : 0.0;
+              m2mm (f, ly->numpop, &from, &to);
+              if (ly->gate_k[f] < 0)
+                sv += st[ly->off_S + to];
+              else
+                {
+                  const double D = jc_sharp_cur[ly->gate_k[f]];
+                  if (D < st[ly->off_G[f]])
+                    return -HUGE_VAL;
+                  sv += jc_gate_S (ly, st, f, D);
+                }
+            }
+        if (ly->xnm[e] || tgrid == NULL
+            || (ly->gate_cf[p] && !(getenv ("MIGRATE_JC_GATENUM") != NULL && atol (getenv ("MIGRATE_JC_GATENUM")) == 1)))
+          lz += jc_gate_logI (ly, e, m, sv / mu, th);
+        else
+          {
+            double v[JC_GRID];
+            const double *x = tgrid + p * JC_GRID;
+            for (q = 0; q < JC_GRID; q++)
+              v[q] = tpri[p * JC_GRID + q] + (m > 0.0 ? m * log (x[q]) : 0.0) - x[q] * sv / mu;
+            lz += jc_logtrapz (v, x, JC_GRID);
+          }
+      }
+  return lz;
+}
+
 /* sum of the gated M integrals of the parameters gated by split group k
    at mean D (-HUGE_VAL below an entry's last event) */
 static double
@@ -949,21 +1003,57 @@ jc_maxactive (void)
 /* Mittag-Leffler alpha (joint_ml.c): up to three populations, each with its
    own Theta and free ('*') or absent ('0') immigration routes with M
    parameters, uniform M priors U(0, max) with one max per receiving
-   population; no growth, skyline segments or divergence */
+   population; splits (not sharp, not gated) and growth (INVARIANT scale)
+   since 6.1.116; no skyline segments */
 static boolean
 jc_ml_supported (world_fmt *world)
 {
   const long numpop = world->numpop;
   long i, e, from, to;
-  if (numpop > 3 || world->has_growth || world->timeelements > 2 || world->has_speciation
-      || world->bayes->mu)
+  if (numpop > 3 || world->timeelements > 2 || world->bayes->mu)
     return FALSE;
   /* migration out of a daughter (forward in time): not with Mittag-Leffler */
   if (species_mig_gated_model (world))
     return FALSE;
+  /* growth (6.1.116): with the INVARIANT clock scale the clock runs
+     u = int lambda(s) ds, linear in 1/Theta and M_tot at any growth rate;
+     the inner integral adds g as a third coordinate. Each growing
+     population needs a growth rate of its own (not shared) */
+  if (world->has_growth)
+    {
+      long q;
+      if (world->options->mlscale != ML_SCALE_INVARIANT)
+        return FALSE;
+      for (i = 0; i < numpop; i++)
+        for (q = i + 1; q < numpop; q++)
+          if (world->options->growpops[i] != 0 && world->options->growpops[i] == world->options->growpops[q])
+            return FALSE;
+    }
+  /* splits (6.1.116): the split terms do not depend on alpha, Theta or M
+     (mlh_div_logp()), so Z(G) is the populations' inner integrals times
+     the usual divergence normalizer; normal or exponential split times and
+     no sharp splits (their exact terms move the crossings, which changes
+     the spells) */
+  if (world->has_speciation)
+    {
+      if (world->species_model_dist != NORMAL_DIST && world->species_model_dist != EXP_DIST)
+        return FALSE;
+      for (i = 0; i < world->species_model_size; i++)
+        {
+          const species_fmt *sp = &world->species_model[i];
+          const long pm = sp->paramindex_mu, ps = sp->paramindex_sigma;
+          const double smax = (ps >= 0 && ps < world->numparam) ? world->bayes->maxparam[ps] : sp->sigma;
+          if (world->species_model_dist == NORMAL_DIST && pm >= 0 && pm < world->numparam
+              && smax <= JC_SHARP_REL * world->bayes->maxparam[pm])
+            return FALSE;
+        }
+    }
   for (i = 0; i < world->numpop2; i++)
     {
-      const char c = world->options->custm2[i];
+      /* a split entry without migration (d, t) is a 0, one with migration
+         (D, T) a free route like * */
+      const char c0 = world->options->custm2[i];
+      const char c = (c0 == 'd' || c0 == 't') ? '0' : ((c0 == 'D' || c0 == 'T') ? '*' : c0);
       if (i < numpop ? c != '*' : strchr ("*0", c) == NULL)
         return FALSE;
       if (c == '*' && world->bayes->map[i][1] != i)
@@ -975,7 +1065,7 @@ jc_ml_supported (world_fmt *world)
             return FALSE;
           m2mm (i, numpop, &from, &to);
           for (e = mstart (to, numpop); e < mend (to, numpop); e++)
-            if (world->options->custm2[e] == '*' && world->bayes->maxparam[e] != world->bayes->maxparam[i])
+            if (strchr ("*DT", world->options->custm2[e]) != NULL && world->bayes->maxparam[e] != world->bayes->maxparam[i])
               return FALSE;
         }
     }
@@ -1315,7 +1405,7 @@ typedef struct
   long cap;
   double *rows;  /* n x nrow */
   long *nspr;    /* per row: its number of spells (Mittag-Leffler) */
-  double *sp;    /* the spells of all rows, two doubles each */
+  double *sp;    /* the spells of all rows, JML_SPW doubles each */
   long nsp, capsp;
   double *zc;    /* log Z per stored row (NAN: not yet computed), kept across
                     the chains of a combination (main, error blocks, stepping
@@ -1390,9 +1480,9 @@ jc_append (jc_store *js, long locus, const double *row, const double *sp, long n
       if (b->nsp + nsp > b->capsp)
         {
           b->capsp = 2 * (b->nsp + nsp) + 1024;
-          b->sp = (double *) myrealloc (b->sp, sizeof (double) * (size_t) (2 * b->capsp));
+          b->sp = (double *) myrealloc (b->sp, sizeof (double) * (size_t) (JML_SPW * b->capsp));
         }
-      memcpy (b->sp + 2 * b->nsp, sp, sizeof (double) * (size_t) (2 * nsp));
+      memcpy (b->sp + JML_SPW * b->nsp, sp, sizeof (double) * (size_t) (JML_SPW * nsp));
       b->nsp += nsp;
     }
   b->n++;
@@ -1664,6 +1754,15 @@ jc_sharp_find (world_fmt *world, const jc_layout *ly, double *st)
       return;
     }
   R[2] = tlo;
+  double *S0 = R + JC_SH_S0 (ly);
+  for (p = 0; p < P; p++)
+    S0[p] = 0.0;
+  for (i = 1; i < T && tl[i - 1].age < tlo; i++)
+    {
+      const double t1 = tl[i].age < tlo ? tl[i].age : tlo;
+      for (p = 0; p < P; p++)
+        S0[p] += (double) tl[i].lineages[p] * (t1 - tl[i - 1].age);
+    }
   double *tlr = R + JC_SH_TL (ly);
   for (i = 1; i < T; i++)
     {
@@ -1739,9 +1838,15 @@ jc_sharp_ok (const jc_layout *ly, const double *R, const double *c)
    NULL without) a piece (a, b) of a growing population adds its count
    change times (e^{gb} - e^{ga}) / g, the growth-weighted integral of
    int k(k-1) e^{gt} dt; a growing population with skyline multipliers
-   restarts its growth at each segment start t_s (e^{g(t - t_s)}) */
+   restarts its growth at each segment start t_s (e^{g(t - t_s)}). dG (NULL:
+   not wanted): per gated entry e its exposure, the lineage time of its
+   receiving population before its split time c (the moved crossings of
+   every split change that population's counts below it), exact from the
+   row's timeline, as the difference to the stored grid's value at c (the
+   term and the normalizer add it to that value) */
 static void
-jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const double *gp, double *dK, double *dS)
+jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const double *gp, double *dK, double *dS,
+                double *dG)
 {
   const long P = ly->numpop, K = ly->nsplit, ni = (long) R[1], NS = ly->nseg;
   const double *tlr = R + JC_SH_TL (ly);
@@ -1749,6 +1854,9 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
   double u = R[2], cut[64 + JC_MAXSEGCUT];
   for (p = 0; p < NS * P; p++)
     dK[p] = dS[p] = 0.0;
+  if (dG != NULL)
+    for (p = 0; p < ly->numpop2; p++)
+      dG[p] = 0.0;
   for (i = 0; i < ni; i++)
     {
       const double v = tlr[i * (1 + P)];
@@ -1809,6 +1917,17 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
                     dK[o + p] += w * (n1 * (n1 - 1.0) - n0 * (n0 - 1.0));
                     dS[o + p] += len * add[p];
                   }
+              if (dG != NULL && ly->ngate > 0)
+                {   /* the pieces below a gate's split time (c[k] is a cut) */
+                  long e, from, to;
+                  for (e = P; e < ly->numpop2; e++)
+                    if (ly->gate_k[e] >= 0)
+                      {
+                        m2mm (e, P, &from, &to);
+                        if (m < c[ly->gate_k[e]])
+                          dG[e] += len * (cnt[to] + add[to]);
+                      }
+                }
             }
           a = b;
         }
@@ -1816,6 +1935,17 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
     }
   for (p = 0; p < NS * P; p++)
     dK[p] /= R[3];
+  if (dG != NULL && ni > 0)
+    {
+      const double *st = R - ly->off_R, *S0 = R + JC_SH_S0 (ly);
+      long e, from, to;
+      for (e = P; e < ly->numpop2; e++)
+        if (ly->gate_k[e] >= 0)
+          {
+            m2mm (e, P, &from, &to);
+            dG[e] += S0[to] - jc_gate_S (ly, st, e, c[ly->gate_k[e]]);
+          }
+    }
 }
 
 /* totals over the skyline segments of per-segment changes (into t) */
@@ -1839,7 +1969,7 @@ static double jc_rate (const jc_layout *ly, const double *phi, long e);
    does not integrate) */
 static double
 jc_sharp_lin (const jc_layout *ly, const boolean *active, const double *phi, const double *dK,
-              const double *dS, double mu, int mode)
+              const double *dS, const double *dG, double mu, int mode)
 {
   long p, e, from, to, sg;
   const long P = ly->numpop;
@@ -1865,7 +1995,17 @@ jc_sharp_lin (const jc_layout *ly, const boolean *active, const double *phi, con
           if (ly->mzero[e])
             continue;
           m2mm (e, P, &from, &to);
-          if (dS[sg * P + to] == 0.0 || (mode == 2 && ly->rep[e] >= 0 && active[ly->rep[e]]))
+          if (mode == 2 && ly->rep[e] >= 0 && active[ly->rep[e]])
+            continue;
+          if (ly->gate_k[e] >= 0)
+            {   /* a gated entry: its exposure below the split time only
+                   (no segments of its own, jc_supported()) */
+              const double x = jc_rate (ly, phi, e);
+              if (sg == 0 && dG != NULL && dG[e] != 0.0 && x > 0.0)
+                v -= x * dG[e] / mu;
+              continue;
+            }
+          if (dS[sg * P + to] == 0.0)
             continue;
           double x = jc_rate (ly, phi, e);
           if (sg > 0 && ly->sky_j[e] >= 0)
@@ -1888,7 +2028,8 @@ jc_sharp_move_row (const jc_layout *ly, const double *st, const double *c, doubl
   const double *R = st + ly->off_R;
   long p, sg;
   double tK[64], tS[64];
-  jc_sharp_delta (ly, R, c, NULL, dK, dS);
+  double *dG = ly->ngate > 0 ? (double *) mycalloc ((size_t) ly->numpop2, sizeof (double)) : NULL;
+  jc_sharp_delta (ly, R, c, NULL, dK, dS, dG);
   jc_sharp_sum (ly, dK, tK);
   jc_sharp_sum (ly, dS, tS);
   memcpy (mv, st, sizeof (double) * (size_t) ly->nrow);
@@ -1896,6 +2037,16 @@ jc_sharp_move_row (const jc_layout *ly, const double *st, const double *c, doubl
     {
       mv[ly->off_K + p] += tK[p];
       mv[ly->off_S + p] += tS[p];
+    }
+  if (dG != NULL)
+    {   /* gated entries: the exposure grid shifted by the change at the
+           split time c (the normalizer reads it there only) */
+      long e, g;
+      for (e = ly->numpop; e < ly->numpop2; e++)
+        if (ly->gate_k[e] >= 0 && dG[e] != 0.0)
+          for (g = 0; g < JC_NGATE; g++)
+            mv[ly->off_G[e] + 1 + g] += dG[e];
+      myfree (dG);
     }
   if (ly->nseg > 1)   /* skyline=PARAM: the per-segment K and S as well */
     for (sg = 0; sg < ly->nseg; sg++)
@@ -1914,7 +2065,7 @@ jc_sharp_move_row (const jc_layout *ly, const double *st, const double *c, doubl
         {
           for (p = 0; p < ly->numpop; p++)
             gp[p] = ly->pop_slot[p] >= 0 ? ly->ggrid[ly->pop_slot[p] * JC_NG + j] : 0.0;
-          jc_sharp_delta (ly, R, c, gp, dKg, dSg);
+          jc_sharp_delta (ly, R, c, gp, dKg, dSg, NULL);
           jc_sharp_sum (ly, dKg, tKg);
           for (p = 0; p < ly->numpop; p++)
             {
@@ -1955,12 +2106,13 @@ jc_sharp_term (const jc_layout *ly, const double *st, const double *phi, double 
   long p;
   for (p = 0; p < ly->numpop; p++)
     gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-  jc_sharp_delta (ly, R, c, gp, dK, dS);
+  double dG[JC_SHMAX];
+  jc_sharp_delta (ly, R, c, gp, dK, dS, ly->ngate > 0 ? dG : NULL);
   for (p = 0; p < ly->numpop; p++)
     if (ly->sharp_pu[p])
       for (k = 0; k < ly->nseg; k++)
         dK[k * ly->numpop + p] = 0.0;   /* in the population's own unit (jc_pop_term_phi) */
-  const double v = jc_sharp_lin (ly, NULL, phi, dK, dS, mu, 0);
+  const double v = jc_sharp_lin (ly, NULL, phi, dK, dS, ly->ngate > 0 ? dG : NULL, mu, 0);
   return v > JC_DOUT ? v : JC_DOUT;
 }
 
@@ -2544,13 +2696,18 @@ jc_record_sample (world_fmt *world)
       for (pop = 0; pop < numpop; pop++)
         st[ly.off_nsp + pop] = 0.0;
       for (i = 0; i < nsp; i++)
-        st[ly.off_nsp + JML_POP (spells[2 * i], numpop)] += 1.0;
+        st[ly.off_nsp + JML_POP (spells[JML_SPW * i], numpop)] += 1.0;
       st[ly.off_inh] = inh;
       st[ly.off_lc] = log (mlh_locus_sites (world, world->locus));
       if (getenv ("MIGRATE_JC_MLCHECK") != NULL)
         {   /* the spells reproduce the sampler's p(G|params) */
           static double worst = 0.0;
-          const double a = mlh_spells_logp (world, spells, nsp), b = mlh_probg_treetimes (world);
+          double dv = 0.0;   /* the split terms (not in the spells) at the sampler's D, S */
+          long kk;
+          for (kk = 0; kk < ly.nsplit; kk++)
+            dv += jc_div_exact (world, ly.split_model[kk], world->param0[ly.split_pmu[kk]],
+                                ly.split_psig[kk] >= 0 ? world->param0[ly.split_psig[kk]] : ly.split_sfix[kk]);
+          const double a = mlh_spells_logp (world, spells, nsp) + dv, b = mlh_probg_treetimes (world);
           if (fabs (a - b) > worst)
             {
               worst = fabs (a - b);
@@ -2559,7 +2716,7 @@ jc_record_sample (world_fmt *world)
           {   /* the joint's own term (its parameter mapping and function
                  table) at the sampler's parameters */
             static double worst2 = 0.0;
-            double *ps = (double *) mycalloc ((size_t) (2 * (nsp > 0 ? nsp : 1)), sizeof (double));
+            double *ps = (double *) mycalloc ((size_t) (JML_SPW * (nsp > 0 ? nsp : 1)), sizeof (double));
             double *phi = (double *) mycalloc ((size_t) ly.nphi, sizeof (double));
             double amin = 1.0, amax = 0.0, v = 0.0;
             long q, off = 0;
@@ -2581,12 +2738,13 @@ jc_record_sample (world_fmt *world)
             for (pop = 0; pop < numpop; pop++)
               {   /* prepare each population's spells (sorted, log dt) */
                 const long n = (long) st[ly.off_nsp + pop];
-                memcpy (ps + 2 * off, spells + 2 * off, sizeof (double) * (size_t) (2 * n));
-                jml_spells_prepare (ps + 2 * off, n, numpop);
+                memcpy (ps + JML_SPW * off, spells + JML_SPW * off, sizeof (double) * (size_t) (JML_SPW * n));
+                jml_spells_prepare (ps + JML_SPW * off, n, numpop);
                 off += n;
               }
             for (q = 0; q < numpop; q++)
               v += jc_ml_term (&ly, st, ps, q, phi);
+            v += dv;
             if (fabs (v - b) > worst2)
               {
                 worst2 = fabs (v - b);
@@ -2646,7 +2804,7 @@ jc_record_sample (world_fmt *world)
         {
           for (i = 0; i < ly.nrow; i++)
             fprintf (jc_file, i ? " %.17g" : "%.17g", st[i]);
-          for (i = 0; i < 2 * nsp; i++)   /* Mittag-Leffler: the spells */
+          for (i = 0; i < JML_SPW * nsp; i++)   /* Mittag-Leffler: the spells */
             fprintf (jc_file, " %.17g", spells[i]);
           fprintf (jc_file, "\n");
           fflush (jc_file);
@@ -2727,7 +2885,7 @@ jc_record_sample (world_fmt *world)
                   if (i % 2 == 0)
                     {
                       if (k > 0 && dst != src)
-                        memmove (b->sp + 2 * dst, b->sp + 2 * src, sizeof (double) * (size_t) (2 * k));
+                        memmove (b->sp + JML_SPW * dst, b->sp + JML_SPW * src, sizeof (double) * (size_t) (JML_SPW * k));
                       b->nspr[i / 2] = k;
                       dst += k;
                     }
@@ -2781,7 +2939,7 @@ jc_pack_buffer (MYREAL **buffer, world_fmt *world, long locus, long maxrep, long
   const long n = (js != NULL) ? js->b[locus].n : 0;
   const long nr = (js != NULL) ? js->nrow : 0;
   const long tot = (js != NULL) ? js->b[locus].nsp : 0;
-  const long size = 2 + n * nr + 1 + n + 2 * tot;
+  const long size = 2 + n * nr + 1 + n + JML_SPW * tot;
   long i;
   *buffer = (MYREAL *) myrealloc (*buffer, sizeof (MYREAL) * (size_t) (size + 1));
   (*buffer)[0] = (MYREAL) nr;
@@ -2792,7 +2950,7 @@ jc_pack_buffer (MYREAL **buffer, world_fmt *world, long locus, long maxrep, long
   for (i = 0; i < n; i++)
     (*buffer)[3 + n * nr + i] = (MYREAL) js->b[locus].nspr[i];
   if (tot > 0)
-    memcpy (*buffer + 3 + n * nr + n, js->b[locus].sp, sizeof (MYREAL) * (size_t) (2 * tot));
+    memcpy (*buffer + 3 + n * nr + n, js->b[locus].sp, sizeof (MYREAL) * (size_t) (JML_SPW * tot));
   return size;
 }
 
@@ -2814,7 +2972,7 @@ jc_unpack_buffer (MYREAL *buffer, world_fmt *world, long locus, long maxrep, lon
   for (i = 0; i < n; i++)
     {
       const long k = (long) cnt[i];
-      jc_append (js, locus, buffer + 2 + i * nr, sp + 2 * off, k);
+      jc_append (js, locus, buffer + 2 + i * nr, sp + JML_SPW * off, k);
       off += k;
     }
 }
@@ -3030,7 +3188,7 @@ jc_pop_term_phi (const jc_layout *ly, const double *st, long pop, const double *
         c[k] = phi[ly->split_pmu[k]];
       for (p = 0; p < ly->numpop; p++)
         gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS);
+      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
       for (k = 0; k < ly->nseg; k++)
         dA += dK[k * ly->numpop + pop];
     }
@@ -3111,7 +3269,7 @@ jc_pop_seg_term_phi (const jc_layout *ly, const double *st, long pop, long sg, c
         c[k] = phi[ly->split_pmu[k]];
       for (p = 0; p < ly->numpop; p++)
         gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS);
+      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
       dA = dK[sg * ly->numpop + pop];
     }
   return jc_pop_seg_term_dA (ly, st, pop, sg, v, g, mu, dA);
@@ -4473,8 +4631,17 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   myfree (X);
   myfree (sharedg);
   myfree (slotdone);
-  if (jc_nodiv)   /* sharp splits: the divergence part is integrated outside */
-    return gx >= 0 ? lz + jc_logtrapz (RT, tgrid_s + gx * JC_TGRID, JC_TGRID) : lz;
+  if (jc_nodiv)
+    {   /* sharp splits: the divergence part is integrated outside, the
+           gated M at the split times of the moved row */
+      if (gx >= 0)
+        {
+          for (t = 0; t < JC_TGRID; t++)
+            z[t] = RT[t] + (ly->ngate > 0 ? jc_gate_at (ly, st, mu, tgrid_s[gx * JC_TGRID + t], NULL, NULL) : 0.0);
+          return lz + jc_logtrapz (z, tgrid_s + gx * JC_TGRID, JC_TGRID);
+        }
+      return ly->ngate > 0 ? lz + jc_gate_at (ly, st, mu, 0.0, tgrid, tpri) : lz;
+    }
   if (gx >= 0)
     {   /* int R_gx(Theta) Div(Theta) dTheta: the divergence normalizer at
            every JC_GXSTEP-th Theta node, linear in between (the grid is
@@ -4639,9 +4806,11 @@ jc_sharp_nest (jc_sharpq *z, long level)
       for (k = 0; k < ly->nsplit; k++)
         if (ly->split_rep[k] == k)   /* a tied group shares one D */
           v += scaling_prior_joint (z->world, ly->split_pmu[k], z->c[k]);
-      v += jc_sharp_lin (ly, z->active, z->world->param0, dK, dS, z->mu, 2);
+      v += jc_sharp_lin (ly, z->active, z->world->param0, dK, dS, NULL, z->mu, 2);
       jc_nodiv = TRUE;
+      jc_sharp_cur = z->c;
       v += jc_log_normalizer (ly, z->active, z->mv, z->mu, z->tgrid, z->tpri, z->tgrid_s, z->tpri_s, z->gpri, z->dq);
+      jc_sharp_cur = NULL;
       jc_nodiv = FALSE;
       return v;
     }
@@ -5020,10 +5189,10 @@ jc_locus_add_spells (jc_locus *L, long *nsp, long *cap, const double *sp, long n
   if (*nsp + n > *cap)
     {
       *cap = 2 * (*nsp + n) + 1024;
-      L->sp = (double *) myrealloc (L->sp, sizeof (double) * (size_t) (2 * *cap));
+      L->sp = (double *) myrealloc (L->sp, sizeof (double) * (size_t) (JML_SPW * *cap));
     }
   if (n > 0)
-    memcpy (L->sp + 2 * *nsp, sp, sizeof (double) * (size_t) (2 * n));
+    memcpy (L->sp + JML_SPW * *nsp, sp, sizeof (double) * (size_t) (JML_SPW * n));
   *nsp += n;
 }
 
@@ -5092,12 +5261,12 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
               if (k > spbuf)
                 {
                   spbuf = 2 * k + 256;
-                  spl = (double *) myrealloc (spl, sizeof (double) * (size_t) (2 * spbuf));
+                  spl = (double *) myrealloc (spl, sizeof (double) * (size_t) (JML_SPW * spbuf));
                 }
-              for (i = 0; i < 2 * k; i++)
+              for (i = 0; i < JML_SPW * k; i++)
                 if (fscanf (f, "%lf", &spl[i]) != 1)
                   break;
-              if (i < 2 * k)
+              if (i < JML_SPW * k)
                 break;
               if (pass == 0)
                 n++;
@@ -5137,7 +5306,7 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
     }
   if (ly->ml)
     for (i = 0; i < kept; i++)
-      jml_spells_prepare (L->sp + 2 * L->spo[i], jc_row_nsp (ly, L->st + i * nrow), ly->numpop);
+      jml_spells_prepare (L->sp + JML_SPW * L->spo[i], jc_row_nsp (ly, L->st + i * nrow), ly->numpop);
   return kept;
 }
 
@@ -5175,7 +5344,7 @@ jc_read_locus (world_fmt *world, const jc_layout *ly, long locus, jc_locus *L)
           if (ly->ml)
             {
               L->spo[keep] = spn;
-              jc_locus_add_spells (L, &spn, &spcap, js->b[locus].sp + 2 * cum[row], js->b[locus].nspr[row]);
+              jc_locus_add_spells (L, &spn, &spcap, js->b[locus].sp + JML_SPW * cum[row], js->b[locus].nspr[row]);
             }
           L->src[keep] = row;
           memcpy (L->st + (keep++) * nrow, js->b[locus].rows + row * nrow, sizeof (double) * (size_t) nrow);
@@ -5206,7 +5375,7 @@ jc_read_locus (world_fmt *world, const jc_layout *ly, long locus, jc_locus *L)
   L->mu = world->options->mu_rates[locus];
   if (ly->ml)
     for (i = 0; i < keep; i++)
-      jml_spells_prepare (L->sp + 2 * L->spo[i], jc_row_nsp (ly, L->st + i * nrow), ly->numpop);
+      jml_spells_prepare (L->sp + JML_SPW * L->spo[i], jc_row_nsp (ly, L->st + i * nrow), ly->numpop);
   return keep;
 }
 
@@ -5231,7 +5400,7 @@ jc_ml_table (double alpha)
 }
 
 /* the spells of a kept row */
-#define JC_SP(Ll, s) ((Ll)->spo != NULL ? (Ll)->sp + 2 * (Ll)->spo[s] : NULL)
+#define JC_SP(Ll, s) ((Ll)->spo != NULL ? (Ll)->sp + JML_SPW * (Ll)->spo[s] : NULL)
 
 /* Mittag-Leffler: log density of population pop's spells at phi */
 static double
@@ -5242,15 +5411,16 @@ jc_ml_term (const jc_layout *ly, const double *st, const double *sp, long pop, c
   for (q = 0; q < pop; q++)
     off += (long) st[ly->off_nsp + q];
   for (e = mstart (pop, ly->numpop); e < mend (pop, ly->numpop); e++)
-    if (ly->rep[e] >= 0)
+    if (ly->rep[e] >= 0 && !ly->mzero[e])
       {
         m2mm (e, ly->numpop, &from, &to);
         M[from] = jc_value (ly, phi, e);
       }
   const double alpha = ly->apar[pop] >= 0 ? phi[ly->apar[pop]] : ly->afix[pop];
-  return jml_pop_logp (sp + 2 * off, (long) st[ly->off_nsp + pop], ly->numpop, st[ly->off_mu],
+  const double g = ly->pop_slot[pop] >= 0 ? phi[ly->slot_param[ly->pop_slot[pop]]] : 0.0;
+  return jml_pop_logp (sp + JML_SPW * off, (long) st[ly->off_nsp + pop], ly->numpop, st[ly->off_mu],
                        st[ly->off_inh], jc_value (ly, phi, pop), M, jc_ml_table (alpha),
-                       ly->mlscale, st[ly->off_lc]);
+                       ly->mlscale, st[ly->off_lc], g != 0.0 ? g : 0.0);
 }
 
 /* Mittag-Leffler: log Z(G) of a row. Populations with their own alpha
@@ -5291,7 +5461,7 @@ jc_ml_lognorm (world_fmt *world, const jc_layout *ly, const double *st, const do
       const long p = ly->apar[pop];
       if (p < 0)
         {
-          lz += jml_inner_log (sp + 2 * off[pop], off[pop + 1] - off[pop], numpop, pop, st[ly->off_mu],
+          lz += jml_inner_log (sp + JML_SPW * off[pop], off[pop + 1] - off[pop], numpop, pop, st[ly->off_mu],
                                st[ly->off_inh], jc_ml_table (ly->afix[pop]), ly->mlscale, st[ly->off_lc], &I[pop]);
           done[pop] = TRUE;
           continue;
@@ -5334,7 +5504,7 @@ jc_ml_lognorm (world_fmt *world, const jc_layout *ly, const double *st, const do
           double v = log (nodew[k]) + scaling_prior_joint (world, p, nodex[k]);
           for (q = pop; q < numpop; q++)
             if (ly->apar[q] == p)
-              v += jml_inner_log (sp + 2 * off[q], off[q + 1] - off[q], numpop, q, st[ly->off_mu],
+              v += jml_inner_log (sp + JML_SPW * off[q], off[q + 1] - off[q], numpop, q, st[ly->off_mu],
                                   st[ly->off_inh], &nodetab[k], ly->mlscale, st[ly->off_lc], &I[q]);
           vals[j] = v;
         }
@@ -5358,6 +5528,9 @@ jc_full_term (const jc_layout *ly, const boolean *active, const double *st, cons
     {
       for (pop = 0; pop < ly->numpop; pop++)
         v += jc_ml_term (ly, st, sp, pop, phi);
+      for (e = 0; e < ly->nsplit; e++)
+        v += jc_div_term (ly, st, e, phi[ly->split_pmu[e]],
+                          ly->split_psig[e] >= 0 ? phi[ly->split_psig[e]] : ly->split_sfix[e]);
       return v;
     }
   for (pop = 0; pop < ly->numpop; pop++)
@@ -5440,15 +5613,26 @@ jc_units_make (const jc_layout *ly, const boolean *active, jc_units *U)
     {
       for (pop = 0; pop < ly->numpop; pop++)
         jc_units_add (U, JC_U_ML, pop, 0);
+      for (e = 0; e < ly->nsplit; e++)
+        jc_units_add (U, JC_U_SPLIT, e, 0);
       U->ndep = (long *) mycalloc ((size_t) ly->nphi, sizeof (long));
       U->dep = (long **) mycalloc ((size_t) ly->nphi, sizeof (long *));
       for (u = 0; u < U->n; u++)
         {
+          if (U->kind[u] == JC_U_SPLIT)
+            {
+              jc_units_dep (U, ly->nphi, ly->split_pmu[U->idx[u]], u);
+              jc_units_dep (U, ly->nphi, ly->split_psig[U->idx[u]], u);
+              continue;
+            }
           pop = U->idx[u];
           jc_units_dep (U, ly->nphi, ly->rep[pop], u);
           for (e = mstart (pop, ly->numpop); e < mend (pop, ly->numpop); e++)
-            jc_units_dep (U, ly->nphi, ly->rep[e], u);
+            if (!ly->mzero[e])
+              jc_units_dep (U, ly->nphi, ly->rep[e], u);
           jc_units_dep (U, ly->nphi, ly->apar[pop], u);
+          if (ly->pop_slot[pop] >= 0)
+            jc_units_dep (U, ly->nphi, ly->slot_param[ly->pop_slot[pop]], u);
         }
       return;
     }
@@ -5911,7 +6095,7 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
   jc_divquad_make (world, ly, &dq);
   /* Mittag-Leffler: the function table and the inner integrals' settings */
   jml_inner mlI[3];
-  jc_mlprior mlctx[3];
+  jc_mlprior mlctx[3], mlgctx[3];
   memset (mlI, 0, sizeof (mlI));
   if (ly->ml)
     {
@@ -5931,12 +6115,28 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
           mlI[pop].logprior = jc_ml_logprior;
           mlI[pop].ctx = &mlctx[pop];
           for (e = mstart (pop, numpop); e < mend (pop, numpop); e++)
-            if (ly->rep[e] >= 0)
+            if (ly->rep[e] >= 0 && !ly->mzero[e])
               {
                 m2mm (e, numpop, &from, &to);
                 mlI[pop].mig_to[mlI[pop].r++] = from;
                 mlI[pop].mmax = world->bayes->maxparam[ly->rep[e]];
               }
+          if (ly->pop_slot[pop] >= 0)
+            {   /* growth: integrated over its prior when free, else fixed */
+              const long gp = ly->slot_param[ly->pop_slot[pop]];
+              mlgctx[pop].world = world;
+              mlgctx[pop].p = gp;
+              if (gp >= 0 && J->active[gp])
+                {
+                  mlI[pop].grow = 1;
+                  mlI[pop].glo = world->bayes->minparam[gp];
+                  mlI[pop].ghi = world->bayes->maxparam[gp];
+                  mlI[pop].glogprior = jc_ml_logprior;
+                  mlI[pop].gctx = &mlgctx[pop];
+                }
+              else
+                mlI[pop].gfix = gp >= 0 ? world->param0[gp] : 0.0;
+            }
         }
       if (amin < 1.0)
         jml_table_init (amin, amax);
@@ -5972,6 +6172,7 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
           else
             {
               Ll->logz[sidx] = ly->ml ? jc_ml_lognorm (world, ly, st, JC_SP (Ll, sidx), mlI)
+                + (ly->nsplit > 0 ? jc_div_normalizer (ly, st, &dq) : 0.0)
                 : (ly->rb && st[ly->off_R] >= 0.0)
                 ? (ly->sharp ? jc_sharp_lognorm (world, ly, J->active, st, st[ly->off_mu], tgrid, tpri, tgrid_s, tpri_s, gpri, &dq)
                    : jc_rb_lognorm (world, ly, J->active, st, st[ly->off_mu], tgrid, tpri, tgrid_s, tpri_s, gpri, &dq))
