@@ -12,6 +12,14 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+November 28  Migrate 6.1.115 Joint combination: sharp splits with skyline segments also with
+             growth; gated migration with a shared M (letters, s, m) or any prior;
+             xNm with growth in the target, gated xNm, and xNm with skyline
+             segments. A Theta shared by populations of which only some grow
+             lost the other populations' terms (fixed). A locus without data is
+             left out of the Joint (its estimate biased the others). Growth
+             integrals of very deep genealogies no longer overflow. MPI:
+             haplotyping with many subloci failed (data request too long).
 November 27  Migrate 6.1.114 Sharp splits (splitstd=0) in the joint combination also with tied
              splits, growth, and gated migration into a daughter of the same split
              (cookbook 11a); before, the joint used a narrow spike there and Joint D

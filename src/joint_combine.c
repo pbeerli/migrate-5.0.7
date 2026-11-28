@@ -104,6 +104,8 @@ extern const MPI_Datatype mpisizeof;
 #define JC_NM 33             /* divergence-time mean grid, local to each genealogy (quadratic) */
 #define JC_DZ 8.0            /* local window: centre +- JC_DZ std */
 #define JC_DOUT (-1e30)      /* divergence term outside a row's window */
+#define JC_SHMAX 1024        /* sharp splits: segments x populations of the per-segment changes */
+#define JC_MAXSEGCUT 64      /* sharp splits: at most this many skyline segments */
 #define JC_NS 17             /* divergence-time std grid (log-spaced cells) */
 #define JC_NGATE 257         /* gated migration: lineage time before the split mean, on a
                                 grid over the prior range of that mean */
@@ -150,6 +152,7 @@ typedef struct
   long nrow;                /* doubles per genealogy */
   long off_c, off_K, off_S, off_m;
   long off_mu;              /* the locus rate of the genealogy (estimated rate: per sample) */
+  long off_ll;              /* the data log likelihood of the genealogy */
   boolean rate;             /* mutation=ESTIMATE: the shared rate is a joint coordinate */
   long rate_p;              /* ... its parameter index */
   long off_lr, nrk;         /* ... log p(D|G,r) on nrk log-spaced rates, then log Lambda(G) */
@@ -213,6 +216,8 @@ typedef struct
   long ngate;
   long *gate_k;            /* per matrix entry: the split whose mean gates it, or -1 */
   long *off_G;             /* per matrix entry: offset of [last event age, S on the grid] */
+  boolean *gate_cf;         /* per gated parameter: M integral in closed form (own uniform
+                               prior from 0); otherwise on the parameter's grid */
   double *gate_b, *gate_c; /* per matrix entry: upper bound and log density of its
                               uniform M prior (Z(G) integrates M in closed form) */
   /* integrated crossing time (MIGRATE_JC_RB, docs/joint_split_rb_design.md):
@@ -288,6 +293,7 @@ jc_layout_free (jc_layout *ly)
   myfree (ly->gate_k);
   myfree (ly->off_G);
   myfree (ly->gate_b);
+  myfree (ly->gate_cf);
   myfree (ly->gate_c);
   myfree (ly->split_to);
   myfree (ly->split_from);
@@ -520,6 +526,10 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
             break;
           }
     }
+  ly->gate_cf = (boolean *) mycalloc ((size_t) world->numpop2, sizeof (boolean));
+  for (p = numpop; p < world->numpop2; p++)
+    ly->gate_cf[p] = log_prior_1 != NULL && log_prior_1[p] == (logprior1ptr) log_prior_uni1
+      && world->bayes->minparam[p] == 0.0;
   /* skyline=PARAM segments */
   ly->nseg = world->timeelements > 2 ? world->timeelements - 1 : 1;
   ly->sky_j = (long *) mycalloc ((size_t) world->numpop2, sizeof (long));
@@ -645,8 +655,10 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
      topology, so the joint integrates one time per split (exact). Every
      split must be sharp (normal split model); tied splits share one time,
      growth moves the growth-weighted integrals, and gated migration into a
-     daughter of the same split time is an ordinary entry (below). Not with
-     skyline segments, Mittag-Leffler or other gated entries.
+     daughter of the same split time is an ordinary entry (below); skyline
+     segments move the per-segment statistics (with growth the per-segment
+     growth integrals, growth restarted at each segment start). Not
+     with Mittag-Leffler or other gated entries.
      MIGRATE_JC_SHARP=0 turns it off; MIGRATE_JC_SHARPCHECK=1 checks the
      terms against the sampler's p(G|params). */
   ly->sharp_par = (long *) mycalloc ((size_t) (ly->nsplit + 1), sizeof (long));
@@ -679,7 +691,8 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
         if (!same)
           gates_ok = FALSE;
       }
-  if (!ly->rb && ly->nsplit >= 1 && !ly->ml && ly->nseg == 1 && gates_ok
+  if (!ly->rb && ly->nsplit >= 1 && !ly->ml && gates_ok
+      && (ly->nseg == 1 || (ly->nseg <= JC_MAXSEGCUT && ly->nseg * numpop <= JC_SHMAX))
       && world->species_model_dist == NORMAL_DIST
       && !(getenv ("MIGRATE_JC_SHARP") != NULL && atol (getenv ("MIGRATE_JC_SHARP")) == 0))
     {
@@ -712,6 +725,8 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
       ly->nrow += ly->rbw;
     }
   ly->off_mu = ly->nrow;
+  ly->nrow += 1;
+  ly->off_ll = ly->nrow;   /* log p(D|G): constant over a locus without data */
   ly->nrow += 1;
   if (jc_rate_shared (world))
     {   /* the shared rate (docs/joint_shared_rate_design.md): the data
@@ -792,37 +807,90 @@ jc_gate_term (const jc_layout *ly, const double *st, long e, double x, double D,
 }
 
 /* log int prior(M) M^m e^{-M s} dM for the uniform prior on [0, b]:
-   e^c gamma(m + 1, b s) / s^(m + 1) */
+   e^c gamma(m + 1, b s) / s^(m + 1). An xNm entry (M = x / Theta_T, x
+   uniform on [0, xmax]) is the same integral over M with b = xmax / Theta_T
+   and the density Theta_T / xmax (th: Theta_T) */
 static double
-jc_gate_logI (const jc_layout *ly, long e, double m, double s)
+jc_gate_logI (const jc_layout *ly, long e, double m, double s, double th)
 {
-  const double b = ly->gate_b[e], c = ly->gate_c[e];
+  const boolean x = ly->xnm[e] && th > 0.0;
+  const double b = x ? ly->gate_b[e] / th : ly->gate_b[e], c = x ? ly->gate_c[e] + log (th) : ly->gate_c[e];
   if (!(s * b > 1e-12))
     return c + (m + 1.0) * log (b) - log (m + 1.0);
   return c + lgamma (m + 1.0) + logincompletegamma (b * s, m + 1.0) - (m + 1.0) * log (s);
 }
 
 /* the gated M integrals of one genealogy on the grid of their split's mean
-   (set by jc_div_normalizer() for the genealogy it integrates) */
+   (set by jc_div_normalizer() for the genealogy it integrates), one per
+   gated parameter p (in the slot of its first gated entry): every entry
+   sharing p contributes its migration count m_e and lineage time, a gated
+   one S_e(D) (on the grid of the first gated entry's split; all gated
+   entries of p are gated by one split group, jc_supported()), an ungated
+   one its whole S. The integral over p: closed form for its own uniform
+   prior from 0 (gate_cf), else on its grid tgrid/tpri */
 static double *jc_gate_cur = NULL;
+static double jc_logtrapz (const double *v, const double *x, long n);
+
+/* the first gated entry of the parameter of e (the table's slot), or -1 */
+static long
+jc_gate_first (const jc_layout *ly, long e)
+{
+  long f;
+  for (f = ly->numpop; f < ly->numpop2; f++)
+    if (ly->gate_k[f] >= 0 && ly->rep[f] == ly->rep[e])
+      return f;
+  return -1;
+}
 
 static void
-jc_gate_table (const jc_layout *ly, const double *st, double mu)
+jc_gate_table (const jc_layout *ly, const double *st, double mu, double th, const double *tgrid,
+               const double *tpri)
 {
-  long e, g, n = 0;
+  long e, f, g, q, n = 0;
   jc_gate_cur = (double *) myrealloc (jc_gate_cur, sizeof (double) * (size_t) ((ly->ngate > 0 ? ly->ngate : 1) * JC_NGATE));
   for (e = ly->numpop; e < ly->numpop2; e++)
     if (ly->gate_k[e] >= 0)
       {
-        const double m = ly->mslot[e] >= 0 ? st[ly->off_m + ly->mslot[e]] : 0.0;
-        for (g = 0; g < JC_NGATE; g++)
-          jc_gate_cur[n * JC_NGATE + g] = jc_gate_logI (ly, e, m, st[ly->off_G[e] + 1 + g] / mu);
+        double *I = jc_gate_cur + n * JC_NGATE;
+        const long p = ly->rep[e];
         n++;
+        if (jc_gate_first (ly, e) != e)
+          continue;   /* done with the parameter's first gated entry */
+        double m = 0.0, s0 = 0.0;
+        long from, to;
+        for (f = ly->numpop; f < ly->numpop2; f++)
+          if (ly->rep[f] == p && !ly->mzero[f])
+            {
+              m += ly->mslot[f] >= 0 ? st[ly->off_m + ly->mslot[f]] : 0.0;
+              m2mm (f, ly->numpop, &from, &to);
+              if (ly->gate_k[f] < 0)
+                s0 += st[ly->off_S + to];
+            }
+        for (g = 0; g < JC_NGATE; g++)
+          {
+            const double D = jc_gate_x (ly, e, g);
+            double sv = s0;
+            for (f = ly->numpop; f < ly->numpop2; f++)
+              if (ly->gate_k[f] >= 0 && ly->rep[f] == p)
+                sv += f == e ? st[ly->off_G[e] + 1 + g] : jc_gate_S (ly, st, f, D);
+            /* MIGRATE_JC_GATENUM=1: the grid integral also for a closed form (test) */
+            if (ly->xnm[e] || tgrid == NULL
+                || (ly->gate_cf[p] && !(getenv ("MIGRATE_JC_GATENUM") != NULL && atol (getenv ("MIGRATE_JC_GATENUM")) == 1)))
+              I[g] = jc_gate_logI (ly, e, m, sv / mu, th);
+            else
+              {
+                double v[JC_GRID];
+                const double *x = tgrid + p * JC_GRID;
+                for (q = 0; q < JC_GRID; q++)
+                  v[q] = tpri[p * JC_GRID + q] + (m > 0.0 ? m * log (x[q]) : 0.0) - x[q] * sv / mu;
+                I[g] = jc_logtrapz (v, x, JC_GRID);
+              }
+          }
       }
 }
 
-/* sum of the gated M integrals of the entries gated by split group k at
-   mean D (-HUGE_VAL below an entry's last event) */
+/* sum of the gated M integrals of the parameters gated by split group k
+   at mean D (-HUGE_VAL below an entry's last event) */
 static double
 jc_gate_group (const jc_layout *ly, const double *st, long k, double D)
 {
@@ -837,6 +905,11 @@ jc_gate_group (const jc_layout *ly, const double *st, long k, double D)
             const long kk = ly->gate_k[e];
             if (D < st[ly->off_G[e]])
               return -HUGE_VAL;
+            if (jc_gate_first (ly, e) != e)
+              {
+                n++;
+                continue;   /* its parameter's integral is in the first entry's slot */
+              }
             double x = (ly->mhi[kk] > ly->mlo[kk]) ? (D - ly->mlo[kk]) / (ly->mhi[kk] - ly->mlo[kk]) * (JC_NGATE - 1) : 0.0;
             long j;
             if (x <= 0.0)
@@ -924,33 +997,51 @@ jc_ml_supported (world_fmt *world)
 }
 
 /// TRUE when the model is one the joint combination handles
+/* MIGRATE_JC_WHY=1: the line of the refusal */
+#define JC_NOTSUP do { if (getenv ("MIGRATE_JC_WHY") != NULL) fprintf (stderr, "jc_supported: refused at line %d\n", __LINE__); return FALSE; } while (0)
 boolean
 jc_supported (world_fmt *world)
 {
   long i;
   if (!world->options->bayes_infer)
-    return FALSE;
+    JC_NOTSUP;
   if (world->has_mlalpha)
     return jc_ml_supported (world);
   /* skyline=PARAM: free ('*') Theta and M multipliers and growth restarted
-     per segment, without xNm parameters. Splits (normal or exponential,
+     per segment. An xNm entry (M = xNm tau_e / Theta_to, the target's Theta
+     at time 0 as migration_M()) only unshared and not gated, into a
+     population with its own free Theta that does not grow. Splits (normal or exponential,
      tied or not) use the same split terms as without segments; the
      per-population density of mlf_hastings.c covers them (checked with
      MIGRATE_JC_GATECHECK) */
   if (world->timeelements > 2)
     {
       if (!world->options->skyline_param || world->skymodel2 == NULL)
-        return FALSE;
+        JC_NOTSUP;
       for (i = 0; i < world->numpop2; i++)
         {
           if (!strchr ("*cg", world->skymodel2[i]))
-            return FALSE;
-          if (i >= world->numpop && !migration_is_M (world, i))
-            return FALSE;
+            JC_NOTSUP;
+          if (i >= world->numpop && !migration_is_M (world, i)
+              && strchr ("0dDtT", world->options->custm2[i]) == NULL)
+            {
+              long from, to, j;
+              const long r = world->bayes->map[i][1];
+              m2mm (i, world->numpop, &from, &to);
+              if (r < world->numpop || r >= world->numpop2 || world->bayes->map[to][1] != to
+                  || !(world->bayes->maxparam[to] > world->bayes->minparam[to])
+                  || (world->has_growth && world->options->growpops[to] != 0)
+                  || (world->has_speciation && species_mig_gated_model (world)
+                      && species_mig_gate (world, from) < (double) HUGE))
+                JC_NOTSUP;
+              for (j = world->numpop; j < world->numpop2; j++)
+                if (j != i && world->bayes->map[j][1] == r)
+                  JC_NOTSUP;   /* a shared xNm */
+            }
           if (world->skymodel2[i] == '*'
               && (world->bayes->map[i][1] < 0 || world->bayes->map[i][1] >= world->numpop2
                   || strchr ("0c", world->options->custm2[i]) != NULL))
-            return FALSE;
+            JC_NOTSUP;
         }
     }
   if (world->has_speciation)
@@ -958,18 +1049,25 @@ jc_supported (world_fmt *world)
       {
         const species_fmt *sp = &world->species_model[i];
         if (!strchr ("dt", sp->type) || sp->paramindex_mu < 0 || sp->paramindex_mu >= world->numparam)
-          return FALSE;   /* (type is lower case: d/D -> 'd', tied t/T -> 't') */
+          JC_NOTSUP;   /* (type is lower case: d/D -> 'd', tied t/T -> 't') */
         /* D free, or fixed (a prior of zero width: bayes_fill() maps it out) */
         if (world->bayes->map[sp->paramindex_mu][1] != sp->paramindex_mu
             && (world->bayes->map[sp->paramindex_mu][1] != INVALID
                 || world->bayes->maxparam[sp->paramindex_mu] > world->bayes->minparam[sp->paramindex_mu]))
-          return FALSE;
+          JC_NOTSUP;
       }
   /* migration out of a daughter (forward in time) waits only up to the
-     mean split time, which couples its M with D: handled for an entry with
-     its own M ('*', not shared) under a uniform prior from 0, without
-     skyline segments of that M (Z(G) integrates M at each D in closed form) */
+     mean split time, which couples its M with D: Z(G) integrates the M at
+     each D (closed form under its own uniform prior from 0, else on the
+     parameter's grid), together with every entry sharing that M (letters,
+     s, m); all gated entries of one M must be gated by one split group,
+     the M free and without skyline segments of its own, not constant. An
+     xNm entry also couples the Theta of its target (integrated around the
+     divergence part, jc_log_normalizer()): only its own xNm ('*', not
+     shared) under a uniform prior from 0 */
   if (species_mig_gated_model (world))
+    {
+    long gxto = -1;
     for (i = world->numpop; i < world->numpop2; i++)
       {
         long from, to, j;
@@ -978,33 +1076,101 @@ jc_supported (world_fmt *world)
         m2mm (i, world->numpop, &from, &to);
         if (species_mig_gate (world, from) >= (double) HUGE)
           continue;
-        /* skyline=PARAM is fine when the gated M itself has no segments:
-           its term uses the lineage time before D over all segments */
-        if (world->options->custm2[i] != '*' || world->bayes->map[i][1] != i
-            || (world->timeelements > 2 && (world->skymodel2 == NULL || world->skymodel2[i] == '*'))
-            || !migration_is_M (world, i) || log_prior_1 == NULL
-            || log_prior_1[i] != (logprior1ptr) log_prior_uni1 || world->bayes->minparam[i] != 0.0)
-          return FALSE;
-        for (j = 0; j < world->numpop2; j++)
-          if (j != i && world->bayes->map[j][1] == i)
-            return FALSE;
+        const long r = world->bayes->map[i][1];
+        if (strchr ("cC", world->options->custm2[i]) != NULL || r < 0 || r >= world->numpop2
+            || !(world->bayes->maxparam[r] > world->bayes->minparam[r]) || log_prior_1 == NULL)
+          JC_NOTSUP;
+        /* skyline=PARAM is fine when the gated M and the entries sharing it
+           have no segments: its term uses the lineage time before D over
+           all segments */
+        for (j = world->numpop; j < world->numpop2; j++)
+          if (world->bayes->map[j][1] == r && strchr ("0dDtT", world->options->custm2[j]) == NULL)
+            {
+              long fj, tj, q;
+              if (world->timeelements > 2 && (world->skymodel2 == NULL || world->skymodel2[j] == '*'))
+                JC_NOTSUP;
+              m2mm (j, world->numpop, &fj, &tj);
+              const double gj = species_mig_gate (world, fj);
+              if (gj < (double) HUGE)
+                {   /* gated by a split of the same tied group as i's gate */
+                  long ki = -1, kj = -1;
+                  for (q = 0; q < world->species_model_size; q++)
+                    {
+                      if (ki < 0 && world->species_model[q].to == from) ki = q;
+                      if (kj < 0 && world->species_model[q].to == fj) kj = q;
+                    }
+                  if (ki < 0 || kj < 0)
+                    JC_NOTSUP;
+                  if (ki != kj && !(world->species_model[ki].type == 't' && world->species_model[kj].type == 't'
+                                    && world->species_model[ki].from == world->species_model[kj].from))
+                    JC_NOTSUP;
+                }
+            }
+        /* xNm (use-M=NO): M = xNm / Theta_to couples Theta_to with the split
+           integrals; all gated xNm entries into one population with its own
+           free Theta (not shared), no growth or skyline segments */
+        if (!migration_is_M (world, i))
+          {
+            if (world->options->custm2[i] != '*' || r != i
+                || log_prior_1[i] != (logprior1ptr) log_prior_uni1 || world->bayes->minparam[i] != 0.0)
+              JC_NOTSUP;
+            for (j = 0; j < world->numpop2; j++)
+              if (j != i && world->bayes->map[j][1] == i)
+                JC_NOTSUP;
+            if ((gxto >= 0 && gxto != to) || world->bayes->map[to][1] != to
+                || !(world->bayes->maxparam[to] > world->bayes->minparam[to])
+                || (world->has_growth && world->options->growpops[to] != 0) || world->timeelements > 2)
+              JC_NOTSUP;
+            for (j = 0; j < world->numpop; j++)
+              if (j != to && world->bayes->map[j][1] == to)
+                JC_NOTSUP;
+            gxto = to;
+          }
       }
+    }
   for (i = 0; i < world->numpop2; i++)
     {
       const char c = world->options->custm2[i];
       /* '*', '0', constant, symmetric, mean (of M or of xNm), letter groups,
          divergence d/D; t/T are recorded as d with a tied species model */
       if (!(strchr ("*0csmSMdDtT", c) || (c >= 'a' && c <= 'z')))
-        return FALSE;
+        JC_NOTSUP;
     }
+  /* a Theta shared by a growing population: the joint integrates the shared
+     Theta outside the growth integrals of its slots, so every population of
+     such a slot must share that Theta; the Theta free, no skyline segments,
+     and none of these populations the target of an xNm entry */
   if (world->has_growth)
     for (i = 0; i < world->numpop; i++)
-      if (world->options->growpops[i] != 0 && world->bayes->map[i][1] != i)
-        return FALSE;   /* a growing population needs its own Theta */
+      {
+        const long r = world->bayes->map[i][1];
+        long j, e, nsh = 0;
+        if (world->options->growpops[i] == 0)
+          continue;
+        for (j = 0; j < world->numpop; j++)
+          if (world->bayes->map[j][1] == r)
+            nsh++;
+        if (r == i && nsh == 1)
+          continue;   /* its own Theta */
+        if (r < 0 || r >= world->numpop || !(world->bayes->maxparam[r] > world->bayes->minparam[r])
+            || world->timeelements > 2)
+          JC_NOTSUP;
+        for (j = 0; j < world->numpop; j++)
+          {
+            if (world->options->growpops[j] == world->options->growpops[i] && world->bayes->map[j][1] != r)
+              JC_NOTSUP;   /* the slot reaches another Theta */
+            if (world->bayes->map[j][1] != r)
+              continue;
+            for (e = mstart (j, world->numpop); e < mend (j, world->numpop); e++)
+              if (strchr ("0dDtT", world->options->custm2[e]) == NULL && !migration_is_M (world, e))
+                JC_NOTSUP;   /* xNm into the group */
+          }
+      }
   /* xNm parameters (use-M=NO, S/M) tie a migration parameter to the Theta of
-     its target: such a population needs its own Theta and no growth, and
-     may be reached by at most one xNm that several entries share (else the
-     normalizer is no longer a product of small integrals) */
+     its target: such a population needs its own Theta, and may be reached
+     by at most one xNm that several entries share (else the normalizer is
+     no longer a product of small integrals); a growing target only with
+     unshared xNm entries and a free Theta */
   {
     const long numpop = world->numpop, numpop2 = world->numpop2;
     long *shared = (long *) mycalloc ((size_t) numpop, sizeof (long));
@@ -1020,8 +1186,14 @@ jc_supported (world_fmt *world)
         if (migration_is_M (world, e) || r < numpop)
           continue;
         m2mm (e, numpop, &from, &to);
-        if (world->bayes->map[to][1] != to
-            || (world->has_growth && world->options->growpops[to] != 0))
+        if (world->bayes->map[to][1] != to)
+          ok = FALSE;
+        /* growth in the target: the xNm is integrated inside the growth
+           group's Theta integral; it must not be shared and the Theta must
+           be free */
+        if (world->has_growth && world->options->growpops[to] != 0
+            && (cnt[r] > 1 || !(world->bayes->maxparam[to] > world->bayes->minparam[to])
+                || world->timeelements > 2))
           ok = FALSE;
         if (cnt[r] > 1)
           {
@@ -1033,10 +1205,10 @@ jc_supported (world_fmt *world)
     myfree (shared);
     myfree (cnt);
     if (!ok)
-      return FALSE;
+      JC_NOTSUP;
   }
   if (jc_nactive (world) > jc_maxactive ())
-    return FALSE;
+    JC_NOTSUP;
   return TRUE;
 }
 
@@ -1237,7 +1409,12 @@ jc_log_growth_dt (double g, double t0, double t1)
   if (fabs (g) < 1e-12)
     return log (dt);
   if (g > 0.0)
-    return g * t0 + log (expm1 (g * dt)) - log (g);
+    {   /* log(e^x - 1) = x + log(1 - e^{-x}): expm1 overflows above x = 709
+           (deep genealogies, large g: the growth grid held inf and NaN, and
+           their normalizers were far too small, 2026-11-27) */
+      const double x = g * dt;
+      return g * t0 + (x > 30.0 ? x + log1p (-exp (-x)) : log (expm1 (x))) - log (g);
+    }
   return g * t0 + log (-expm1 (g * dt)) - log (-g);
 }
 
@@ -1556,18 +1733,21 @@ jc_sharp_ok (const jc_layout *ly, const double *R, const double *c)
 
 /* sharp splits: the changes of the coalescence integrals K (divided by the
    inheritance scalar) and lineage times S of every population when the
-   crossings of each split move from c0 to c. With growth (gp: the growth rate
-   of every population, NULL without) a piece (a, b) of a growing population
-   adds its count change times (e^{gb} - e^{ga}) / g, the growth-weighted
-   integral of int k(k-1) e^{gt} dt */
+   crossings of each split move from c0 to c, per skyline segment:
+   dK[sg * numpop + p] (one segment without skyline=PARAM; jc_sharp_sum()
+   gives the totals). With growth (gp: the growth rate of every population,
+   NULL without) a piece (a, b) of a growing population adds its count
+   change times (e^{gb} - e^{ga}) / g, the growth-weighted integral of
+   int k(k-1) e^{gt} dt; a growing population with skyline multipliers
+   restarts its growth at each segment start t_s (e^{g(t - t_s)}) */
 static void
 jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const double *gp, double *dK, double *dS)
 {
-  const long P = ly->numpop, K = ly->nsplit, ni = (long) R[1];
+  const long P = ly->numpop, K = ly->nsplit, ni = (long) R[1], NS = ly->nseg;
   const double *tlr = R + JC_SH_TL (ly);
   long i, k, p, q, nc;
-  double u = R[2], cut[64];
-  for (p = 0; p < P; p++)
+  double u = R[2], cut[64 + JC_MAXSEGCUT];
+  for (p = 0; p < NS * P; p++)
     dK[p] = dS[p] = 0.0;
   for (i = 0; i < ni; i++)
     {
@@ -1582,6 +1762,9 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
           if (Sk[3] > u && Sk[3] < v) cut[nc++] = Sk[3];
           if (c[k] > u && c[k] < v) cut[nc++] = c[k];
         }
+      for (k = 1; k < NS && nc < 62 + JC_MAXSEGCUT; k++)   /* skyline segment boundaries */
+        if (ly->segt[k] > u && ly->segt[k] < v)
+          cut[nc++] = ly->segt[k];
       for (q = 1; q < nc; q++)
         {
           long j;
@@ -1615,22 +1798,37 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
                   add[ly->split_to[k]] += Sk[2] * sgn;
                   add[ly->split_from[k]] -= Sk[2] * sgn;
                 }
+              const long o = NS > 1 ? jc_seg (ly, m) * P : 0;
               for (p = 0; p < P; p++)
                 if (add[p] != 0.0)
                   {
                     const double n0 = cnt[p], n1 = cnt[p] + add[p];
                     const double g = gp != NULL ? gp[p] : 0.0;
-                    const double w = g != 0.0 ? exp (g * a) * expm1 (g * len) / g : len;
-                    dK[p] += w * (n1 * (n1 - 1.0) - n0 * (n0 - 1.0));
-                    dS[p] += len * add[p];
+                    const double t0 = (NS > 1 && ly->off_sA[p] >= 0) ? ly->segt[o / P] : 0.0;
+                    const double w = g != 0.0 ? exp (g * (a - t0)) * expm1 (g * len) / g : len;
+                    dK[o + p] += w * (n1 * (n1 - 1.0) - n0 * (n0 - 1.0));
+                    dS[o + p] += len * add[p];
                   }
             }
           a = b;
         }
       u = v;
     }
-  for (p = 0; p < P; p++)
+  for (p = 0; p < NS * P; p++)
     dK[p] /= R[3];
+}
+
+/* totals over the skyline segments of per-segment changes (into t) */
+static void
+jc_sharp_sum (const jc_layout *ly, const double *d, double *t)
+{
+  long p, sg;
+  for (p = 0; p < ly->numpop; p++)
+    {
+      t[p] = 0.0;
+      for (sg = 0; sg < ly->nseg; sg++)
+        t[p] += d[sg * ly->numpop + p];
+    }
 }
 
 static double jc_value (const jc_layout *ly, const double *phi, long e);
@@ -1643,28 +1841,38 @@ static double
 jc_sharp_lin (const jc_layout *ly, const boolean *active, const double *phi, const double *dK,
               const double *dS, double mu, int mode)
 {
-  long p, e, from, to;
+  long p, e, from, to, sg;
+  const long P = ly->numpop;
   double v = 0.0;
-  for (p = 0; p < ly->numpop; p++)
-    if (dK[p] != 0.0)
-      {
-        if (mode == 2 && ly->rep[p] >= 0 && active[ly->rep[p]])
-          continue;
-        const double th = jc_value (ly, phi, p);
-        if (!(th > 0.0))
-          return -HUGE_VAL;
-        v -= dK[p] / (mu * th);
-      }
-  for (e = ly->numpop; e < ly->numpop2; e++)
+  /* per skyline segment: Theta tau and M tau of the segment (tau = 1 in
+     segment 0 and for entries without segments) */
+  for (sg = 0; sg < ly->nseg; sg++)
     {
-      if (ly->mzero[e])
-        continue;
-      m2mm (e, ly->numpop, &from, &to);
-      if (dS[to] == 0.0 || (mode == 2 && ly->rep[e] >= 0 && active[ly->rep[e]]))
-        continue;
-      const double x = jc_rate (ly, phi, e);
-      if (x > 0.0)
-        v -= x * dS[to] / mu;
+      for (p = 0; p < P; p++)
+        if (dK[sg * P + p] != 0.0)
+          {
+            if (mode == 2 && ly->rep[p] >= 0 && active[ly->rep[p]])
+              continue;
+            double th = jc_value (ly, phi, p);
+            if (sg > 0 && ly->sky_j[p] >= 0)
+              th *= phi[JC_TAU (ly, ly->sky_j[p], sg)];
+            if (!(th > 0.0))
+              return -HUGE_VAL;
+            v -= dK[sg * P + p] / (mu * th);
+          }
+      for (e = P; e < ly->numpop2; e++)
+        {
+          if (ly->mzero[e])
+            continue;
+          m2mm (e, P, &from, &to);
+          if (dS[sg * P + to] == 0.0 || (mode == 2 && ly->rep[e] >= 0 && active[ly->rep[e]]))
+            continue;
+          double x = jc_rate (ly, phi, e);
+          if (sg > 0 && ly->sky_j[e] >= 0)
+            x *= phi[JC_TAU (ly, ly->sky_j[e], sg)];
+          if (x > 0.0)
+            v -= x * dS[sg * P + to] / mu;
+        }
     }
   return v;
 }
@@ -1678,30 +1886,51 @@ static void
 jc_sharp_move_row (const jc_layout *ly, const double *st, const double *c, double *mv, double *dK, double *dS)
 {
   const double *R = st + ly->off_R;
-  long p;
+  long p, sg;
+  double tK[64], tS[64];
   jc_sharp_delta (ly, R, c, NULL, dK, dS);
+  jc_sharp_sum (ly, dK, tK);
+  jc_sharp_sum (ly, dS, tS);
   memcpy (mv, st, sizeof (double) * (size_t) ly->nrow);
   for (p = 0; p < ly->numpop; p++)
     {
-      mv[ly->off_K + p] += dK[p];
-      mv[ly->off_S + p] += dS[p];
+      mv[ly->off_K + p] += tK[p];
+      mv[ly->off_S + p] += tS[p];
     }
+  if (ly->nseg > 1)   /* skyline=PARAM: the per-segment K and S as well */
+    for (sg = 0; sg < ly->nseg; sg++)
+      for (p = 0; p < ly->numpop; p++)
+        {
+          mv[ly->off_sK + sg * ly->numpop + p] += dK[sg * ly->numpop + p];
+          mv[ly->off_sS + sg * ly->numpop + p] += dS[sg * ly->numpop + p];
+        }
   if (ly->nslot > 0)
-    {
-      double gp[64], dKg[64], dSg[64];
+    {   /* growth integrals on every grid node: the whole-tree A, or per
+           segment (growth restarted there) with skyline multipliers; a
+           population with segment integrals keeps A unmoved (unused) */
+      double gp[64], dKg[JC_SHMAX], dSg[JC_SHMAX], tKg[64];
       long j;
       for (j = 0; j < JC_NG; j++)
         {
           for (p = 0; p < ly->numpop; p++)
             gp[p] = ly->pop_slot[p] >= 0 ? ly->ggrid[ly->pop_slot[p] * JC_NG + j] : 0.0;
           jc_sharp_delta (ly, R, c, gp, dKg, dSg);
+          jc_sharp_sum (ly, dKg, tKg);
           for (p = 0; p < ly->numpop; p++)
-            if (ly->pop_slot[p] >= 0 && dKg[p] != 0.0)
-              {
-                double *A = mv + ly->off_A[p] + j;
-                const double tot = exp (*A) + dKg[p];
-                *A = tot > 0.0 ? log (tot) : -HUGE_VAL;
-              }
+            {
+              if (ly->pop_slot[p] < 0)
+                continue;
+              for (sg = 0; sg < (ly->off_sA[p] >= 0 ? ly->nseg : 1); sg++)
+                {
+                  const double d = ly->off_sA[p] >= 0 ? dKg[sg * ly->numpop + p] : tKg[p];
+                  if (d == 0.0)
+                    continue;
+                  double *A = mv + (ly->off_sA[p] >= 0 ? ly->off_sA[p] + sg * JC_NG : ly->off_A[p]) + j;
+                  const double tot = exp (*A) + d;
+                  /* overflow: zero density at this grid point (A = inf) */
+                  *A = !isfinite (tot) ? HUGE_VAL : (tot > 0.0 ? log (tot) : -HUGE_VAL);
+                }
+            }
         }
     }
 }
@@ -1712,7 +1941,7 @@ static double
 jc_sharp_term (const jc_layout *ly, const double *st, const double *phi, double mu)
 {
   const double *R = st + ly->off_R;
-  double c[64], dK[64], dS[64];
+  double c[64], dK[JC_SHMAX], dS[JC_SHMAX];
   long k;
   if (R[0] == -1.0)
     return 0.0;
@@ -1729,7 +1958,8 @@ jc_sharp_term (const jc_layout *ly, const double *st, const double *phi, double 
   jc_sharp_delta (ly, R, c, gp, dK, dS);
   for (p = 0; p < ly->numpop; p++)
     if (ly->sharp_pu[p])
-      dK[p] = 0.0;   /* in the population's own unit (jc_pop_term_phi) */
+      for (k = 0; k < ly->nseg; k++)
+        dK[k * ly->numpop + p] = 0.0;   /* in the population's own unit (jc_pop_term_phi) */
   const double v = jc_sharp_lin (ly, NULL, phi, dK, dS, mu, 0);
   return v > JC_DOUT ? v : JC_DOUT;
 }
@@ -1914,13 +2144,19 @@ jc_sharp_check (world_fmt *world, const jc_layout *ly, const double *st)
       construct_tymelist (world, &world->treetimes[0]);
       p[side] = probg_treetimes (world);
       memcpy (phi, world->param0, sizeof (double) * (size_t) ly->np);
+      for (j = 0; j < ly->nfree; j++)   /* skyline multipliers (tau) */
+        {
+          long sg2;
+          for (sg2 = 1; sg2 < ly->nseg; sg2++)
+            phi[JC_TAU (ly, j, sg2)] = world->timek[sg2 * world->numpop2 + ly->sky_k[j]];
+        }
       jt[side] = jc_full_term (ly, act, st, NULL, phi, st[ly->off_mu]);
       if (side == 1)
         {   /* the normalizer's moved row against the moved genealogy's own
                statistics (K, S, growth integrals) */
           static double wK = 0.0, wA = 0.0;
           double *mv = (double *) mycalloc ((size_t) ly->nrow, sizeof (double));
-          double dK[64], dS[64], Kd[64], Sd[64];
+          double dK[JC_SHMAX], dS[JC_SHMAX], Kd[64], Sd[64];
           const double inh = R[3];
           vtlist *tl2 = world->treetimes->tl;
           const long T2 = world->treetimes->T;
@@ -1935,11 +2171,57 @@ jc_sharp_check (world_fmt *world, const jc_layout *ly, const double *st)
                 Kd[pp] += k * (k - 1.0) * dt / inh;
                 Sd[pp] += k * dt;
               }
+          if (ly->nseg > 1)
+            {   /* per skyline segment: the moved row's sK, sS against the genealogy */
+              static double wsK = 0.0, wsA = 0.0;
+              long sg3;
+              for (sg3 = 0; sg3 < ly->nseg; sg3++)
+                for (pp = 0; pp < ly->numpop; pp++)
+                  {
+                    double kk = 0.0, ss = 0.0;
+                    for (ii = 1; ii < T2 - 1; ii++)
+                      {
+                        const double a0 = tl2[ii - 1].age > ly->segt[sg3] ? tl2[ii - 1].age : ly->segt[sg3];
+                        const double a1 = tl2[ii].age < ly->segt[sg3 + 1] ? tl2[ii].age : ly->segt[sg3 + 1];
+                        if (a1 <= a0)
+                          continue;
+                        const double k = (double) jc_rb_count (tl2, ii, pp);
+                        kk += k * (k - 1.0) * (a1 - a0) / inh;
+                        ss += k * (a1 - a0);
+                      }
+                    const double e2 = fabs (mv[ly->off_sK + sg3 * ly->numpop + pp] - kk)
+                      + fabs (mv[ly->off_sS + sg3 * ly->numpop + pp] - ss);
+                    if (e2 > wsK) wsK = e2;
+                    if (ly->off_sA[pp] >= 0)
+                      for (jj = 0; jj < JC_NG; jj += 16)
+                        {   /* growth restarted at the segment start */
+                          const double gg = ly->ggrid[ly->pop_slot[pp] * JC_NG + jj];
+                          double a = -HUGE_VAL;
+                          for (ii = 1; ii < T2 - 1; ii++)
+                            {
+                              const double a0 = tl2[ii - 1].age > ly->segt[sg3] ? tl2[ii - 1].age : ly->segt[sg3];
+                              const double a1 = tl2[ii].age < ly->segt[sg3 + 1] ? tl2[ii].age : ly->segt[sg3 + 1];
+                              const double k = (double) jc_rb_count (tl2, ii, pp);
+                              if (a1 > a0 && k > 1.0)
+                                a = jc_logadd (a, log (k * (k - 1.0))
+                                               + jc_log_growth_dt (gg, a0 - ly->segt[sg3], a1 - ly->segt[sg3]));
+                            }
+                          a -= log (inh);
+                          const double m = mv[ly->off_sA[pp] + sg3 * JC_NG + jj];
+                          /* relative to the larger of stored and moved (an
+                             emptied segment keeps a round-off residue) */
+                          const double sc = fmax (fmax (m, a), st[ly->off_sA[pp] + sg3 * JC_NG + jj]);
+                          const double eA = sc == -HUGE_VAL ? 0.0 : fabs (exp (m - sc) - exp (a - sc));
+                          if (eA > wsA) wsA = eA;
+                        }
+                  }
+              fprintf (stderr, "JC_SHARPSEG worst per-segment |K|+|S| %.3g, growth integral (relative) %.3g\n", wsK, wsA);
+            }
           for (pp = 0; pp < ly->numpop; pp++)
             {
               const double eK = fabs (mv[ly->off_K + pp] - Kd[pp]) + fabs (mv[ly->off_S + pp] - Sd[pp]);
               if (eK > wK) wK = eK;
-              if (ly->pop_slot[pp] >= 0)
+              if (ly->pop_slot[pp] >= 0 && ly->off_sA[pp] < 0)
                 for (jj = 0; jj < JC_NG; jj += 16)
                   {
                     const double gg = ly->ggrid[ly->pop_slot[pp] * JC_NG + jj];
@@ -2253,6 +2535,7 @@ jc_record_sample (world_fmt *world)
      modifier is a nuisance parameter of the locus, integrated out by the
      mixture over its genealogies */
   st[ly.off_mu] = world->options->mu_rates[world->locus];
+  st[ly.off_ll] = world->likelihood[world->G];
   st[ly.off_rep] = (double) world->rep;
   const double inh = world->options->inheritance_scalars[world->locus];
   if (ly.ml)
@@ -2712,7 +2995,9 @@ jc_pop_term_dA (const jc_layout *ly, const double *st, long pop, double theta, d
   if (dA != 0.0)
     {
       A += dA;
-      if (!(A > 0.0))
+      if (!isfinite (A))
+        return -HUGE_VAL;   /* overflow (inf, or inf - inf): zero density, as A = inf */
+      if (A < 0.0)
         A = 0.0;
     }
   return c * (LOG2 - jc_log_memo (mu * theta, &lx, &ll)) - A / (mu * theta) + tg;
@@ -2739,14 +3024,15 @@ jc_pop_term_phi (const jc_layout *ly, const double *st, long pop, const double *
   double dA = 0.0;
   if (ly->sharp && ly->sharp_pu[pop] && st[ly->off_R] == 0.0)
     {
-      double c[64], gp[64], dK[64], dS[64];
+      double c[64], gp[64], dK[JC_SHMAX], dS[JC_SHMAX];
       long k, p;
       for (k = 0; k < ly->nsplit; k++)
         c[k] = phi[ly->split_pmu[k]];
       for (p = 0; p < ly->numpop; p++)
         gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
       jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS);
-      dA = dK[pop];
+      for (k = 0; k < ly->nseg; k++)
+        dA += dK[k * ly->numpop + pop];
     }
   return jc_pop_term_dA (ly, st, pop, phi[ly->rep[pop]], g, mu, NAN, dA);
 }
@@ -2764,9 +3050,12 @@ jc_mig_term (const jc_layout *ly, const double *st, long e, double x, double mu)
   return (m > 0.0 ? m * jc_log_memo (x, &lx, &ll) : 0.0) - x * st[ly->off_S + to] / mu;
 }
 
-/* skyline=PARAM: population pop in segment sg with size v (= Theta tau) */
+/* skyline=PARAM: population pop in segment sg with size v (= Theta tau);
+   dA is added to the segment's growth-weighted integral (sharp splits, as
+   jc_pop_term_dA()) */
 static double
-jc_pop_seg_term (const jc_layout *ly, const double *st, long pop, long sg, double v, double g, double mu)
+jc_pop_seg_term_dA (const jc_layout *ly, const double *st, long pop, long sg, double v, double g, double mu,
+                    double dA)
 {
   static double lx = -1.0, ll = 0.0;
   if (v <= 0.0)
@@ -2775,7 +3064,7 @@ jc_pop_seg_term (const jc_layout *ly, const double *st, long pop, long sg, doubl
   if (ly->off_sA[pop] >= 0)
     {   /* growth restarted at the segment start; segment 0 carries g sum (t - t_s) */
       const double *As = st + ly->off_sA[pop] + sg * JC_NG;
-      double lA;
+      double lA, A;
       if (jc_zgidx >= 0)
         {
           lA = As[jc_zgidx];
@@ -2783,10 +3072,49 @@ jc_pop_seg_term (const jc_layout *ly, const double *st, long pop, long sg, doubl
         }
       else
         lA = jc_logA_grid (ly, As, pop, g);
-      return c * (LOG2 - jc_log_memo (mu * v, &lx, &ll)) - exp (lA) / (mu * v)
+      A = exp (lA);
+      if (dA != 0.0)
+        {
+          A += dA;
+          if (!isfinite (A))
+            return -HUGE_VAL;
+          if (A < 0.0)
+            A = 0.0;
+        }
+      return c * (LOG2 - jc_log_memo (mu * v, &lx, &ll)) - A / (mu * v)
         + (sg == 0 ? g * st[ly->off_t[pop]] : 0.0);
     }
-  return c * (LOG2 - jc_log_memo (mu * v, &lx, &ll)) - st[ly->off_sK + sg * ly->numpop + pop] / (mu * v);
+  return c * (LOG2 - jc_log_memo (mu * v, &lx, &ll)) - (st[ly->off_sK + sg * ly->numpop + pop] + dA) / (mu * v);
+}
+
+static double
+jc_pop_seg_term (const jc_layout *ly, const double *st, long pop, long sg, double v, double g, double mu)
+{
+  return jc_pop_seg_term_dA (ly, st, pop, sg, v, g, mu, 0.0);
+}
+
+/* the segment term of the joint (full term and units): a growing daughter
+   or ancestor with skyline multipliers (sharp_pu) on the row with the
+   crossings at D, as jc_pop_term_phi() */
+static double
+jc_pop_seg_term_phi (const jc_layout *ly, const double *st, long pop, long sg, const double *phi, double mu)
+{
+  const long s = ly->pop_slot[pop];
+  const double g = s >= 0 ? phi[ly->slot_param[s]] : 0.0;
+  const double v = phi[ly->rep[pop]] * (sg ? phi[JC_TAU (ly, ly->sky_j[pop], sg)] : 1.0);
+  double dA = 0.0;
+  if (ly->sharp && ly->sharp_pu[pop] && st[ly->off_R] == 0.0)
+    {
+      double c[64], gp[64], dK[JC_SHMAX], dS[JC_SHMAX];
+      long k, p;
+      for (k = 0; k < ly->nsplit; k++)
+        c[k] = phi[ly->split_pmu[k]];
+      for (p = 0; p < ly->numpop; p++)
+        gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
+      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS);
+      dA = dK[sg * ly->numpop + pop];
+    }
+  return jc_pop_seg_term_dA (ly, st, pop, sg, v, g, mu, dA);
 }
 
 /* skyline=PARAM: migration entry e in segment sg at rate x (= M tau) */
@@ -3680,9 +4008,9 @@ jc_div_normalizer (const jc_layout *ly, const double *st, const jc_divquad *q)
    but the joint sampler enforces it. Constant factors of the prior cancel
    in p(G)/Z(G). */
 static void
-jc_sky_logR (const jc_layout *ly, const double *st, long e, double mu, const double *x, double *R)
+jc_sky_logR_n (const jc_layout *ly, const double *st, long e, double mu, const double *x, long n, double *R)
 {
-  const long n = JC_TGRID, j = ly->sky_j[e];
+  const long j = ly->sky_j[e];
   const double lx0 = log (x[0]);
   const double h = (log (x[n - 1]) - lx0) / (double) (n - 1);
   const long E = (long) ceil (SKYLINE_HISTMAX / h);   /* extension on each side */
@@ -3778,6 +4106,57 @@ jc_sky_logR (const jc_layout *ly, const double *st, long e, double mu, const dou
   myfree (C);
 }
 
+static void
+jc_sky_logR (const jc_layout *ly, const double *st, long e, double mu, const double *x, double *R)
+{
+  jc_sky_logR_n (ly, st, e, mu, x, JC_TGRID, R);
+}
+
+/* an unshared xNm entry e with skyline multipliers into population pop
+   (rate x tau_s / Theta in segment s): X[t] = log int prior(x) R_e(x /
+   Theta_t) dx at every Theta node of pop. R_e depends on M = x / Theta
+   only: the multiplier recursion once on one log-M grid that covers every
+   x / Theta_t (spacing the finer of the two grids'), read off by linear
+   interpolation in log M */
+static void
+jc_xnm_sky (const jc_layout *ly, const double *st, long e, long pop, double mu, const double *tgrid_s,
+            const double *tpri_s, double *X)
+{
+  const long r = ly->rep[e], n = JC_TGRID;
+  const double *xg = tgrid_s + r * n, *tg = tgrid_s + pop * n;
+  const double hx = (log (xg[n - 1]) - log (xg[0])) / (double) (n - 1);
+  const double ht = (log (tg[n - 1]) - log (tg[0])) / (double) (n - 1);
+  const double lo = log (xg[0]) - log (tg[n - 1]), hi = log (xg[n - 1]) - log (tg[0]);
+  double h = hx < ht ? hx : ht;
+  long nm = (long) ceil ((hi - lo) / h) + 1, i, t;
+  if (nm > 4 * n)
+    nm = 4 * n;
+  h = (hi - lo) / (double) (nm - 1);
+  double *mg = (double *) mycalloc ((size_t) nm, sizeof (double));
+  double *RM = (double *) mycalloc ((size_t) nm, sizeof (double));
+  double z[JC_TGRID];
+  for (i = 0; i < nm; i++)
+    mg[i] = exp (lo + h * (double) i);
+  jc_sky_logR_n (ly, st, e, mu, mg, nm, RM);
+  for (t = 0; t < n; t++)
+    {
+      for (i = 0; i < n; i++)
+        {
+          double u = (log (xg[i]) - log (tg[t]) - lo) / h;
+          long q = (long) floor (u);
+          if (q < 0) { q = 0; u = 0.0; }
+          if (q > nm - 2) { q = nm - 2; u = (double) (nm - 1); }
+          u -= (double) q;
+          const double a = RM[q], b = RM[q + 1];
+          z[i] = tpri_s[r * n + i]
+            + (isfinite (a) && isfinite (b) ? a + u * (b - a) : (u < 0.5 ? a : b));
+        }
+      X[t] = jc_logtrapz (z, xg, n);
+    }
+  myfree (mg);
+  myfree (RM);
+}
+
 /* TRUE when parameter p is the parameter of a free skyline entry */
 static boolean
 jc_sky_param (const jc_layout *ly, long p)
@@ -3787,6 +4166,16 @@ jc_sky_param (const jc_layout *ly, long p)
     if (ly->rep[ly->sky_k[j]] == p)
       return TRUE;
   return FALSE;
+}
+
+/* gated xNm: Theta nodes between direct divergence normalizers
+   (MIGRATE_JC_GXSTEP; 1 = every node) */
+static long
+jc_gx_step (void)
+{
+  const char *e = getenv ("MIGRATE_JC_GXSTEP");
+  const long v = e != NULL ? atol (e) : 4;
+  return v < 1 ? 1 : v;
 }
 
 /* log normalizer of one genealogy: product of independent blocks */
@@ -3811,12 +4200,27 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   boolean *inmulti = (boolean *) mycalloc ((size_t) numpop, sizeof (boolean));
   long *nent = (long *) mycalloc ((size_t) numpop2, sizeof (long));
   double *R = NULL;
+  /* gated xNm entries (all into one population gx, jc_supported()): their
+     M = xNm / Theta_gx couples the Theta integral of gx with the split
+     integrals; gx's Theta is integrated last, around the divergence part */
+  long gx = -1;
+  double RT[JC_TGRID];
   for (e = numpop; e < numpop2; e++)
-    if (ly->xnm[e] && ly->rep[e] >= 0 && active[ly->rep[e]])
+    if (ly->gate_k[e] >= 0 && ly->xnm[e] && ly->rep[e] >= 0 && active[ly->rep[e]])
       {
         long from, to;
         m2mm (e, numpop, &from, &to);
-        xpop[to] = TRUE;
+        gx = to;
+      }
+  for (e = numpop; e < numpop2; e++)
+    if (ly->xnm[e] && ly->gate_k[e] < 0 && ly->rep[e] >= 0 && active[ly->rep[e]])
+      {
+        long from, to;
+        m2mm (e, numpop, &from, &to);
+        /* a growing target integrates its xNm entries inside its growth
+           group (jc_supported(): unshared xNm, own active Theta) */
+        if (ly->pop_slot[to] < 0)
+          xpop[to] = TRUE;
         nent[ly->rep[e]]++;
       }
   for (e = numpop; e < numpop2; e++)
@@ -3829,16 +4233,29 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   for (pop = 0; pop < numpop; pop++)
     if (xpop[pop])
       {
+        double RS[JC_TGRID], XS[JC_TGRID];
         if (R == NULL)
           R = (double *) mycalloc ((size_t) (numpop * JC_TGRID), sizeof (double));
+        if (ly->sky_j[pop] >= 0)   /* the target's own multipliers (jc_supported(): its own Theta) */
+          jc_sky_logR (ly, st, pop, mu, tgrid_s + pop * JC_TGRID, RS);
+        for (t = 0; t < JC_TGRID; t++)
+          R[pop * JC_TGRID + t] = (active[pop] ? tpri_s[pop * JC_TGRID + t] : 0.0)
+            + (ly->sky_j[pop] >= 0 ? RS[t] : jc_pop_term (ly, st, pop, tgrid_s[pop * JC_TGRID + t], 0.0, mu, NAN));
+        for (e = mstart (pop, numpop); e < mend (pop, numpop); e++)
+          if (ly->xnm[e] && ly->sky_j[e] >= 0 && ly->gate_k[e] < 0 && ly->rep[e] >= 0 && active[ly->rep[e]]
+              && nent[ly->rep[e]] == 1)
+            {   /* an xNm with its own multipliers */
+              jc_xnm_sky (ly, st, e, pop, mu, tgrid_s, tpri_s, XS);
+              for (t = 0; t < JC_TGRID; t++)
+                R[pop * JC_TGRID + t] += XS[t];
+            }
         for (t = 0; t < JC_TGRID; t++)
           {
             const double th = tgrid_s[pop * JC_TGRID + t];
             double *Rt = R + pop * JC_TGRID + t;
-            *Rt = (active[pop] ? tpri_s[pop * JC_TGRID + t] : 0.0)
-              + jc_pop_term (ly, st, pop, th, 0.0, mu, NAN);
             for (e = mstart (pop, numpop); e < mend (pop, numpop); e++)
-              if (ly->xnm[e] && ly->rep[e] >= 0 && active[ly->rep[e]] && nent[ly->rep[e]] == 1)
+              if (ly->xnm[e] && ly->sky_j[e] < 0 && ly->gate_k[e] < 0 && ly->rep[e] >= 0 && active[ly->rep[e]]
+                  && nent[ly->rep[e]] == 1)
                 {
                   const long r = ly->rep[e];
                   for (q = 0; q < JC_TGRID; q++)
@@ -3846,7 +4263,9 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
                   *Rt += jc_logtrapz (z, tgrid_s + r * JC_TGRID, JC_TGRID);
                 }
           }
-        if (!inmulti[pop])
+        if (pop == gx)
+          memcpy (RT, R + pop * JC_TGRID, sizeof (double) * JC_TGRID);
+        else if (!inmulti[pop])
           lz += jc_logtrapz (R + pop * JC_TGRID, tgrid_s + pop * JC_TGRID, JC_TGRID);
       }
   /* shared xNm parameters: int prior(x) prod_pop int R_pop(Theta) e^{sum h_e(x/Theta)} */
@@ -3881,7 +4300,8 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   /* skyline=PARAM: a parameter of free entries is integrated on its
      JC_TGRID grid, each free entry contributing R_e (jc_sky_logR()) */
   for (p = 0; p < numpop2 && ly->nfree > 0; p++)
-    if (active[p] && jc_sky_param (ly, p) && !(p < numpop && ly->off_sA[p] >= 0))
+    if (active[p] && jc_sky_param (ly, p) && !(p < numpop && ly->off_sA[p] >= 0)
+        && !(p < numpop && xpop[p]) && !(p >= numpop && ly->xnm[p]))   /* xNm and their targets: above */
       {
         const double *x = tgrid_s + p * JC_TGRID;
         double Re[JC_TGRID];
@@ -3903,9 +4323,62 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
             }
         lz += jc_logtrapz (z, x, JC_TGRID);
       }
+  if (gx >= 0 && !xpop[gx])   /* gx without other xNm entries: its R on the same grid */
+    for (t = 0; t < JC_TGRID; t++)
+      RT[t] = tpri_s[gx * JC_TGRID + t] + jc_pop_term (ly, st, gx, tgrid_s[gx * JC_TGRID + t], 0.0, mu, NAN);
+  /* a Theta shared by several populations of which some grow: Theta outside,
+     each growth slot of the group inside (jc_supported(): the slots hold only
+     populations of the group) */
+  boolean *sharedg = (boolean *) mycalloc ((size_t) numpop, sizeof (boolean));
+  boolean *slotdone = (boolean *) mycalloc ((size_t) (ly->nslot + 1), sizeof (boolean));
+  for (p = 0; p < numpop && ly->nslot > 0; p++)
+    {
+      long nm = 0;
+      boolean grow = FALSE;
+      if (!active[p] || xpop[p] || p == gx || jc_sky_param (ly, p))
+        continue;
+      for (pop = 0; pop < numpop; pop++)
+        if (ly->rep[pop] == p)
+          {
+            nm++;
+            if (ly->pop_slot[pop] >= 0)
+              grow = TRUE;
+          }
+      if (nm < 2 || !grow)
+        continue;
+      sharedg[p] = TRUE;
+      for (t = 0; t < JC_TGRID; t++)
+        {
+          const double th = tgrid_s[p * JC_TGRID + t];
+          u[t] = tpri_s[p * JC_TGRID + t];
+          for (pop = 0; pop < numpop; pop++)
+            if (ly->rep[pop] == p && ly->pop_slot[pop] < 0)
+              u[t] += jc_pop_term (ly, st, pop, th, 0.0, mu, NAN);
+          for (s = 0; s < ly->nslot; s++)
+            {
+              boolean in = FALSE;
+              for (pop = 0; pop < numpop; pop++)
+                if (ly->rep[pop] == p && ly->pop_slot[pop] == s)
+                  in = TRUE;
+              if (!in)
+                continue;
+              slotdone[s] = TRUE;
+              const double *gg = ly->ggrid + s * JC_NG;
+              for (g = 0; g < JC_NG; g++)
+                {
+                  w[g] = gpri[s * JC_NG + g];
+                  for (pop = 0; pop < numpop; pop++)
+                    if (ly->pop_slot[pop] == s)
+                      w[g] += jc_pop_term (ly, st, pop, th, gg[g], mu, st[ly->off_A[pop] + g]);
+                }
+              u[t] += jc_logtrapz (w, gg, JC_NG);
+            }
+        }
+      lz += jc_logtrapz (u, tgrid_s + p * JC_TGRID, JC_TGRID);
+    }
   /* Theta parameters without growth: all populations that share it */
   for (p = 0; p < numpop; p++)
-    if (active[p] && !xpop[p] && !(ly->pop_slot[p] >= 0 && ly->rep[p] == p) && !jc_sky_param (ly, p))
+    if (active[p] && !xpop[p] && p != gx && !sharedg[p] && !(ly->pop_slot[p] >= 0 && ly->rep[p] == p) && !jc_sky_param (ly, p))
       {
         for (g = 0; g < JC_GRID; g++)
           {
@@ -3933,8 +4406,32 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   /* growth groups: int prior(g) prod_pop int prior(Theta) e^{f(Theta, g)};
      a population with skyline multipliers contributes R(Theta) of its
      multiplier recursion at each growth node (every JC_SKYG-th node) */
+  /* xNm entries into a growing population: M = xNm / Theta (the Theta at
+     time 0, as the sampler's migration_M()); each xNm integrated at every
+     Theta node, once (it does not depend on g) */
+  double *X = NULL;
+  for (e = numpop; e < numpop2 && ly->nslot > 0; e++)
+    if (ly->xnm[e] && ly->rep[e] >= 0 && active[ly->rep[e]])
+      {
+        long from, to;
+        m2mm (e, numpop, &from, &to);
+        if (ly->pop_slot[to] < 0 || !active[to])
+          continue;
+        if (X == NULL)
+          X = (double *) mycalloc ((size_t) (numpop * JC_TGRID), sizeof (double));
+        const long r = ly->rep[e];
+        for (t = 0; t < JC_TGRID; t++)
+          {
+            const double th = tgrid_s[to * JC_TGRID + t];
+            for (q = 0; q < JC_TGRID; q++)
+              z[q] = tpri_s[r * JC_TGRID + q] + jc_mig_term (ly, st, e, tgrid_s[r * JC_TGRID + q] / th, mu);
+            X[to * JC_TGRID + t] += jc_logtrapz (z, tgrid_s + r * JC_TGRID, JC_TGRID);
+          }
+      }
   for (s = 0; s < ly->nslot; s++)
     {
+      if (slotdone[s])   /* integrated with its shared Theta above */
+        continue;
       const double *gg = ly->ggrid + s * JC_NG;
       long stride = 1, ng = 0;
       double wg[JC_NG], xg[JC_NG];
@@ -3962,6 +4459,9 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
                     for (t = 0; t < JC_TGRID; t++)
                       u[t] = tpri_s[pop * JC_TGRID + t]
                         + jc_pop_term (ly, st, pop, tgrid_s[pop * JC_TGRID + t], gg[g], mu, Ag);
+                    if (X != NULL)   /* xNm entries into pop */
+                      for (t = 0; t < JC_TGRID; t++)
+                        u[t] += X[pop * JC_TGRID + t];
                   }
                 w[g] += jc_logtrapz (u, tgrid_s + pop * JC_TGRID, JC_TGRID);
               }
@@ -3970,10 +4470,40 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
         }
       lz += jc_logtrapz (wg, xg, ng);
     }
+  myfree (X);
+  myfree (sharedg);
+  myfree (slotdone);
   if (jc_nodiv)   /* sharp splits: the divergence part is integrated outside */
-    return lz;
+    return gx >= 0 ? lz + jc_logtrapz (RT, tgrid_s + gx * JC_TGRID, JC_TGRID) : lz;
+  if (gx >= 0)
+    {   /* int R_gx(Theta) Div(Theta) dTheta: the divergence normalizer at
+           every JC_GXSTEP-th Theta node, linear in between (the grid is
+           uniform in log Theta) */
+      double dn[JC_TGRID];
+      const long stp = jc_gx_step ();
+      for (t = 0;; t += stp)
+        {   /* the nodes 0, stp, 2 stp, ... and the last one */
+          if (t > JC_TGRID - 1)
+            t = JC_TGRID - 1;
+          jc_gate_table (ly, st, mu, tgrid_s[gx * JC_TGRID + t], NULL, NULL);
+          dn[t] = jc_div_normalizer (ly, st, dq);
+          if (t == JC_TGRID - 1)
+            break;
+        }
+      for (t = 0; t < JC_TGRID; t++)
+        if (t % stp != 0 && t != JC_TGRID - 1)
+          {
+            const long a = (t / stp) * stp, b = a + stp < JC_TGRID ? a + stp : JC_TGRID - 1;
+            const double f = (double) (t - a) / (double) (b - a);
+            dn[t] = (isfinite (dn[a]) && isfinite (dn[b])) ? dn[a] + f * (dn[b] - dn[a]) : (f < 0.5 ? dn[a] : dn[b]);
+          }
+      for (t = 0; t < JC_TGRID; t++)
+        z[t] = RT[t] + dn[t];
+      lz += jc_logtrapz (z, tgrid_s + gx * JC_TGRID, JC_TGRID);
+      return lz;
+    }
   if (ly->ngate > 0)   /* the gated M integrals, used inside the divergence integrals */
-    jc_gate_table (ly, st, mu);
+    jc_gate_table (ly, st, mu, 0.0, tgrid, tpri);
   lz += jc_div_normalizer (ly, st, dq);
   return lz;
 }
@@ -4102,7 +4632,7 @@ jc_sharp_nest (jc_sharpq *z, long level)
   const double *R = z->st + ly->off_R;
   if (level == z->nlev)
     {
-      double dK[64], dS[64], v = 0.0;
+      double dK[JC_SHMAX], dS[JC_SHMAX], v = 0.0;
       long k, p;
       jc_sharp_move_row (ly, z->st, z->c, z->mv, dK, dS);
       (void) p;
@@ -4497,6 +5027,25 @@ jc_locus_add_spells (jc_locus *L, long *nsp, long *cap, const double *sp, long n
   *nsp += n;
 }
 
+/* loci without data in the joint (jc_eval_start(); for the outfile note) */
+static long jc_nodata_loci = 0;
+
+/* TRUE when the data log likelihood of the n stored genealogies of a locus
+   is the same (no data: all sites missing, or a single sequence) */
+static boolean
+jc_no_data (const jc_layout *ly, const jc_locus *L, long n)
+{
+  long i;
+  double lo = HUGE_VAL, hi = -HUGE_VAL;
+  for (i = 0; i < n; i++)
+    {
+      const double v = L->st[i * ly->nrow + ly->off_ll];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  return isfinite (lo) && isfinite (hi) && hi - lo <= 1e-9 * (1.0 + fabs (hi));
+}
+
 static long
 jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus *L)
 {
@@ -4814,12 +5363,10 @@ jc_full_term (const jc_layout *ly, const boolean *active, const double *st, cons
   for (pop = 0; pop < ly->numpop; pop++)
     if (ly->rep[pop] >= 0 && active[ly->rep[pop]])
       {
-        const long s = ly->pop_slot[pop];
         const long j = ly->sky_j[pop];
         if (j >= 0)
           for (sg = 0; sg < ly->nseg; sg++)
-            v += jc_pop_seg_term (ly, st, pop, sg, phi[ly->rep[pop]] * (sg ? phi[JC_TAU (ly, j, sg)] : 1.0),
-                                  s >= 0 ? phi[ly->slot_param[s]] : 0.0, mu);
+            v += jc_pop_seg_term_phi (ly, st, pop, sg, phi, mu);
         else
           v += jc_pop_term_phi (ly, st, pop, phi, mu);
       }
@@ -4829,7 +5376,7 @@ jc_full_term (const jc_layout *ly, const boolean *active, const double *st, cons
         const long j = ly->sky_j[e];
         if (j >= 0)
           for (sg = 0; sg < ly->nseg; sg++)
-            v += jc_mig_seg_term (ly, st, e, sg, phi[ly->rep[e]] * (sg ? phi[JC_TAU (ly, j, sg)] : 1.0), mu);
+            v += jc_mig_seg_term (ly, st, e, sg, jc_rate (ly, phi, e) * (sg ? phi[JC_TAU (ly, j, sg)] : 1.0), mu);
         else
           v += ly->gate_k[e] >= 0
             ? jc_gate_term (ly, st, e, jc_rate (ly, phi, e), phi[ly->split_pmu[ly->gate_k[e]]], mu)
@@ -4953,8 +5500,21 @@ jc_units_make (const jc_layout *ly, const boolean *active, jc_units *U)
           jc_units_dep (U, ly->nphi, ly->rep[i], u);
           if (U->kind[u] == JC_U_POPSEG && ly->off_sA[i] >= 0)
             jc_units_dep (U, ly->nphi, ly->slot_param[ly->pop_slot[i]], u);
+          if (U->kind[u] == JC_U_POPSEG && ly->sharp_pu[i])
+            {   /* evaluated on the moved row: also the split times */
+              long k;
+              for (k = 0; k < ly->nsplit; k++)
+                if (ly->split_to[k] == i || ly->split_from[k] == i)
+                  jc_units_dep (U, ly->nphi, ly->split_pmu[k], u);
+            }
           if (U->sg[u] > 0)
             jc_units_dep (U, ly->nphi, JC_TAU (ly, ly->sky_j[i], U->sg[u]), u);
+          if (U->kind[u] == JC_U_MIGSEG && ly->xnm[i])
+            {   /* M = xNm / Theta of the target */
+              long from, to;
+              m2mm (i, ly->numpop, &from, &to);
+              jc_units_dep (U, ly->nphi, ly->rep[to], u);
+            }
           break;
         case JC_U_MIG:
           jc_units_dep (U, ly->nphi, ly->rep[i], u);
@@ -5048,14 +5608,13 @@ jc_unit_term (const jc_layout *ly, const jc_units *U, long u, const double *st, 
     case JC_U_POP:
       return jc_pop_term_phi (ly, st, i, phi, mu);
     case JC_U_POPSEG:
-      return jc_pop_seg_term (ly, st, i, sg, phi[ly->rep[i]] * (sg ? phi[JC_TAU (ly, ly->sky_j[i], sg)] : 1.0),
-                              ly->pop_slot[i] >= 0 ? phi[ly->slot_param[ly->pop_slot[i]]] : 0.0, mu);
+      return jc_pop_seg_term_phi (ly, st, i, sg, phi, mu);
     case JC_U_MIG:
       if (ly->gate_k[i] >= 0)
         return jc_gate_term (ly, st, i, jc_rate (ly, phi, i), phi[ly->split_pmu[ly->gate_k[i]]], mu);
       return jc_mig_term (ly, st, i, jc_rate (ly, phi, i), mu);
     case JC_U_MIGSEG:
-      return jc_mig_seg_term (ly, st, i, sg, phi[ly->rep[i]] * (sg ? phi[JC_TAU (ly, ly->sky_j[i], sg)] : 1.0), mu);
+      return jc_mig_seg_term (ly, st, i, sg, jc_rate (ly, phi, i) * (sg ? phi[JC_TAU (ly, ly->sky_j[i], sg)] : 1.0), mu);
     case JC_U_SPLITRB:
       return jc_rb_term (ly, st, phi, mu);
     case JC_U_RATE:
@@ -5090,6 +5649,7 @@ typedef struct
   long incr;         /* more terms than this: sums updated by differences */
   long tmin, tmax;
   double lognz;   /* log of the prior mass the normalizers integrate (no-event row) */
+  double nunres;  /* genealogies whose growth integral the grid does not resolve */
 } jc_local;
 
 static void
@@ -5151,7 +5711,9 @@ jc_active (world_fmt *world, const jc_layout *ly)
       for (s = 0; s < ly->nsplit && ly->sharp; s++)
         if (ly->split_to[s] == p || ly->split_from[s] == p)
           aff = TRUE;
-      ly->sharp_pu[p] = aff && ly->rep[p] >= 0 && active[ly->rep[p]] && ly->sky_j[p] < 0;
+      /* skyline multipliers: only growing populations (their segment
+         integrals; without growth the plain per-segment change is safe) */
+      ly->sharp_pu[p] = aff && ly->rep[p] >= 0 && active[ly->rep[p]] && (ly->sky_j[p] < 0 || ly->off_sA[p] >= 0);
     }
   return active;
 }
@@ -5242,6 +5804,32 @@ jc_zcache (world_fmt *world, const jc_layout *ly, const jc_locus *L, long sidx)
   return (L->src[sidx] >= 0 && L->src[sidx] < b->nzc) ? &b->zc[L->src[sidx]] : NULL;
 }
 
+/* a growth integral the grid does not resolve: log A changes by more than
+   JC_GSTEPWARN between neighbouring growth nodes, or is not finite. Such
+   genealogies are very deep (lineages that coalesce only far in the past,
+   typically under negative growth without data); their normalizers miss
+   the narrow peak in g and are too small (2026-11-27) */
+#define JC_GSTEPWARN 5.0
+static boolean
+jc_growth_unresolved (const jc_layout *ly, const double *st)
+{
+  long pop, j;
+  for (pop = 0; pop < ly->numpop; pop++)
+    if (ly->pop_slot[pop] >= 0)
+      {
+        const double *A = st + ly->off_A[pop];
+        for (j = 0; j < JC_NG; j++)
+          if (!isfinite (A[j]) && A[j] != -HUGE_VAL)
+            return TRUE;
+        for (j = 0; j + 1 < JC_NG; j++)
+          if (isfinite (A[j]) && isfinite (A[j + 1]) && fabs (A[j + 1] - A[j]) > JC_GSTEPWARN)
+            return TRUE;
+      }
+  return FALSE;
+}
+
+static double jc_unres = 0.0, jc_unres_rows = 0.0;   /* for the outfile note */
+
 /* builds the local object for the given loci at phi; returns the local sum
    of log f_l */
 static double
@@ -5254,13 +5842,35 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
   const long numpop = ly->numpop;
   J->active = jc_active (world, ly);
   J->L = (jc_locus *) mycalloc ((size_t) (nloci > 0 ? nloci : 1), sizeof (jc_locus));
+  jc_nodata_loci = 0;
   for (i = 0; i < nloci; i++)
     {
       const long locus = loci[i];
       if (locus < 0 || locus >= world->loci || world->data->skiploci[locus])
         continue;
+      /* MIGRATE_JC_DROP=k (test): locus k (1-based) is left out of the joint,
+         which then also runs on a single locus */
+      if (getenv ("MIGRATE_JC_DROP") != NULL && atol (getenv ("MIGRATE_JC_DROP")) == locus + 1)
+        continue;
       J->L[J->nl].locus = locus;
-      if (jc_read_locus (world, ly, locus, &J->L[J->nl]) > 0)
+      const long nr = jc_read_locus (world, ly, locus, &J->L[J->nl]);
+      if (nr > 0 && !world->options->prioralone && jc_no_data (ly, &J->L[J->nl], nr))
+        {   /* the data likelihood is the same for every genealogy: the
+               locus's factor p(D_l|params) / p(D_l) is exactly 1, but its
+               estimate (the mean of p(G|params) / Z(G) over genealogies drawn
+               from the prior) is noisy where the other loci put their
+               weight and biased the product (2026-11-28: a locus of '?'
+               moved the split times of a gated model). Left out; its own
+               marginal likelihood still enters the joint one */
+          jc_nodata_loci++;
+          myfree (J->L[J->nl].st);
+          myfree (J->L[J->nl].sp);
+          myfree (J->L[J->nl].spo);
+          myfree (J->L[J->nl].src);
+          memset (&J->L[J->nl], 0, sizeof (jc_locus));
+          continue;
+        }
+      if (nr > 0)
         J->nl++;
     }
   if (J->nl == 0)
@@ -5375,6 +5985,8 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
               v += un[u];
             }
           Ll->cur[sidx] = v - Ll->logz[sidx];
+          if (jc_growth_unresolved (ly, st))
+            J->nunres += 1.0;
           if (ly->rb && st[ly->off_R] >= 0.0)
             {
               nrb++;
@@ -5863,7 +6475,7 @@ jc_worker_service (world_fmt *world, long part)
   const long np = jc_phi_size (world);
   MPI_Comm comm = jc_make_comm (jc_nworkers (world));
   double *phi = (double *) mycalloc ((size_t) np, sizeof (double));
-  double pkt[4], vals[5], dummy[5];
+  double pkt[4], vals[7], dummy[7];
   long *loci = (long *) mycalloc ((size_t) (locidone > 0 ? locidone : 1), sizeof (long));
   long i, pending_p = -1;
   double pending_x = 0.0;
@@ -5881,7 +6493,9 @@ jc_worker_service (world_fmt *world, long part)
       vals[3] += log ((double) J.L[i].n);
     }
   vals[4] = J.nl > 0 ? (double) J.nl * J.lognz : 0.0;
-  MPI_Reduce (vals, dummy, 5, MPI_DOUBLE, MPI_SUM, 0, comm);
+  vals[5] = J.nunres;
+  vals[6] = (double) jc_nodata_loci;
+  MPI_Reduce (vals, dummy, 7, MPI_DOUBLE, MPI_SUM, 0, comm);
   vals[0] = J.nl ? (double) J.tmin : HUGE_VAL;
   vals[1] = J.nl ? -(double) J.tmax : HUGE_VAL;
   MPI_Reduce (vals, dummy, 2, MPI_DOUBLE, MPI_MIN, 0, comm);
@@ -5969,7 +6583,7 @@ jc_eval_start (world_fmt *world, jc_eval *E, const double *phi, long part)
       const long nw = jc_nworkers (world);
       const long numelem2 = 2 * (world->numpop2 + (world->options->gamma ? 1 : 0));
       MYREAL *temp = (MYREAL *) mycalloc ((size_t) (numelem2 + 2), sizeof (MYREAL));
-      double vals[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 }, sums[5], mins[2];
+      double vals[7] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }, sums[7], mins[2];
       long w;
       temp[0] = (MYREAL) MIGMPI_JC;
       temp[1] = (MYREAL) part;   /* which genealogies (jc_part) */
@@ -5979,8 +6593,11 @@ jc_eval_start (world_fmt *world, jc_eval *E, const double *phi, long part)
       E->mpi = TRUE;
       E->comm = jc_make_comm (nw);
       MPI_Bcast ((void *) phi, (int) jc_phi_size (world), MPI_DOUBLE, 0, E->comm);
-      MPI_Reduce (vals, sums, 5, MPI_DOUBLE, MPI_SUM, 0, E->comm);
+      MPI_Reduce (vals, sums, 7, MPI_DOUBLE, MPI_SUM, 0, E->comm);
       E->rows = sums[2];
+      jc_nodata_loci = (long) (sums[6] + 0.5);   /* loci without data, left out by the workers */
+      jc_unres = sums[5];
+      jc_unres_rows = sums[2];
       E->logF = sums[0] - sums[3];
       E->lognz = sums[4];
       vals[0] = vals[1] = HUGE_VAL;
@@ -6005,6 +6622,8 @@ jc_eval_start (world_fmt *world, jc_eval *E, const double *phi, long part)
         E->logF -= log ((double) E->local.L[l].n);
       }
     E->lognz = E->local.nl > 0 ? (double) E->local.nl * E->local.lognz : 0.0;
+    jc_unres = E->local.nunres;
+    jc_unres_rows = E->rows;
     E->tmin = E->local.tmin;
     E->tmax = E->local.tmax;
     if (getenv ("MIGRATE_JC_PROFILE") != NULL)
@@ -6717,7 +7336,7 @@ jc_run (world_fmt *world, const jc_layout *ly, const boolean *active, const doub
   *rows = E.rows;
   *tmin = E.tmin;
   *tmax = E.tmax;
-  if (E.nl < 2)
+  if (E.nl < ((getenv ("MIGRATE_JC_DROP") != NULL || jc_nodata_loci > 0) ? 1 : 2))
     {
       jc_eval_end (&E, FALSE);
       myfree (phi);
@@ -6850,6 +7469,18 @@ jc_run (world_fmt *world, const jc_layout *ly, const boolean *active, const doub
                      jc_full_term (&J->ly, J->active, st, JC_SP (&J->L[l], top), x, st[J->ly.off_mu]));
             for (k2 = 0; k2 < ly->nsplit; k2++)
               fprintf (stderr, " split%ld c %.6f n %.0f", k2, st[ly->off_D[k2]], st[ly->off_D[k2] + 1]);
+            for (k2 = 0; k2 < ly->numpop; k2++)
+              if (ly->pop_slot[k2] >= 0)
+                {   /* growth grid: largest step of log A between nodes, the ends */
+                  const double *A = st + ly->off_A[k2];
+                  double dmx = 0.0;
+                  long j2;
+                  for (j2 = 0; j2 + 1 < JC_NG; j2++)
+                    if (fabs (A[j2 + 1] - A[j2]) > dmx)
+                      dmx = fabs (A[j2 + 1] - A[j2]);
+                  fprintf (stderr, " pop%ld logA[0] %.2f logA[mid] %.2f logA[end] %.2f max-step %.2f", k2, A[0],
+                           A[JC_NG / 2], A[JC_NG - 1], dmx);
+                }
             fprintf (stderr, "\n");
             myfree (lz);
           }
@@ -6884,7 +7515,7 @@ jc_ss (world_fmt *world, const jc_layout *ly, const boolean *active, const doubl
   jc_eval E;
   memcpy (phi, phi0, sizeof (double) * (size_t) nphi);
   jc_eval_start (world, &E, phi, 0);
-  if (E.nl < 2)
+  if (E.nl < ((getenv ("MIGRATE_JC_DROP") != NULL || jc_nodata_loci > 0) ? 1 : 2))
     {
       jc_eval_end (&E, FALSE);
       myfree (phi);
@@ -7508,6 +8139,11 @@ jc_print_note (world_fmt *world, FILE *out)
                   "        genealogies per locus, up to %li used per locus); the plots and the\n"
                   "        other tables use it, except for Joint* parameters (they use All)\n",
              js->nloci_used, js->tmin, js->tmax, jc_maxsamples (world, js->nrow));
+  if (js != NULL && js->done && jc_nodata_loci > 0)
+    FPRINTF (out, "        %li locus%s without data (the same likelihood for every genealogy, e.g.\n"
+                  "        all sites missing) %s left out of the Joint (%s factor is exactly 1)\n",
+             jc_nodata_loci, jc_nodata_loci > 1 ? "es" : "", jc_nodata_loci > 1 ? "are" : "is",
+             jc_nodata_loci > 1 ? "their" : "its");
   if (js != NULL && js->done)
     {
       /* the split-time spread S: a stored genealogy's split term is a product
@@ -7529,6 +8165,13 @@ jc_print_note (world_fmt *world, FILE *out)
                       "        S are mostly the prior, read S as an upper estimate\n");
       if (js->has_mcerr)
         jc_print_mcerr (world, js, out);
+      if (jc_unres > 0.0)
+        FPRINTF (out, "        Growth: %.0f of %.0f stored genealogies (%.2g%%) are so deep that the\n"
+                      "        joint's growth grid does not resolve their growth integral (lineages\n"
+                      "        that coalesce only far in the past, typically with negative growth);\n"
+                      "        their normalizers are too small, and even a few of them can take all\n"
+                      "        the weight of a locus. Narrow the growth prior (exclude strongly\n"
+                      "        negative rates) or compare the Joint rows with All\n", jc_unres, jc_unres_rows, 100.0 * jc_unres / (jc_unres_rows > 0.0 ? jc_unres_rows : 1.0));
     }
   else if (jc_impossible > 0)
     FPRINTF (out, "(All) combined as the product of the per-locus marginal posteriors\n"
