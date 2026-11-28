@@ -842,6 +842,25 @@ double mlh_spells_logp(world_fmt *world, const double *sp, long n)
       const double alpha = mlh_alpha(world, pop);
       const double lam = mlh_lambda(world, pop, k);
       const double g = mlh_growth(world, pop);
+      if (world->timeelements > 2)
+        {   /* skyline=PARAM segments: as mlh_logp_perpop_sky() (not gated) */
+          const double age = a0 + dt;
+          const long sb = mlh_seg(world, age);
+          const double A = (k > 1) ? k * (k - 1) * mlh_pairrate_s(world, pop, sb) / 2.0 : 0.0;
+          const double B = k * mlh_migtotal_s(world, pop, sb);
+          const double gt = (g != 0.0) ? g * (age - mlh_gstart(world, pop, sb)) : 0.0;
+          const double u = mlh_u_spell(world, pop, k, a0, age);
+          if (kind == 0)
+            logp += mlh_logS_u(u, alpha);
+          else
+            {
+              const double lam_end = A * exp(gt) + B;
+              const double rate = (kind == 1) ? mlh_pairrate_s(world, pop, sb) * exp(gt)
+                : mlh_migrate_s(world, kind - 2, pop, sb);
+              logp += mlh_logf_u(u, mlh_rate(world, lam_end, alpha), alpha) - log(lam_end) + log(rate);
+            }
+          continue;
+        }
       if (g != 0.0 && k > 1)
         {
           const double A = k * (k - 1) * mlh_pairrate(world, pop) / 2.0, B = k * mlh_migtotal(world, pop);

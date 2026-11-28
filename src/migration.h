@@ -753,6 +753,12 @@ typedef struct
    samples are kept only until the ESS is computed */
 #define SKYLINE_HISTBINS 320
 #define SKYLINE_HISTMAX 8.0
+/* event and skyline histograms (mig-histogram, skyline): events older than
+   this age or beyond this many bins are not recorded; the bins grow with
+   the age, and a runaway genealogy (e.g. small Mittag-Leffler alpha without
+   data) asked for billions of them (2026-11-28) */
+#define EVENTHIST_MAXAGE 1000.0
+#define EVENTHIST_MAXBINS 1000000L
 /* joint grid of (log parameter, log tau) per multiplier, combined over loci
    like the other parameters (product of the per-locus posteriors divided by
    the prior loci-1 times) but in two dimensions, so that the correlation

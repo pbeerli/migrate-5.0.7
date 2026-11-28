@@ -378,6 +378,17 @@ void calculate_event_values(duo **eventbins, long *eventbinnum, MYREAL eventinte
     //    warning("Bin (%li) is smaller than zero or bigger than 10000", bin);
     //    return;
     //  }
+    if (age > EVENTHIST_MAXAGE || bin >= EVENTHIST_MAXBINS || bin < 0)
+      {   /* too old for the histogram: not recorded (memory guard) */
+        static boolean warned = FALSE;
+        if (!warned)
+          {
+            warned = TRUE;
+            warning ("Event histogram: events older than %g (or beyond %ld bins) are not recorded; a genealogy reached age %g\n",
+                     EVENTHIST_MAXAGE, EVENTHIST_MAXBINS, (double) age);
+          }
+        return;
+      }
     diff = bin - lastbin;
     val = 1.0;
     if(from == to)
