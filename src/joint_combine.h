@@ -20,6 +20,7 @@ extern void jc_clear_locus (world_fmt *world, long locus);
 extern long jc_pack_buffer (MYREAL **buffer, world_fmt *world, long locus, long maxrep, long numpop);
 extern void jc_unpack_buffer (MYREAL *buffer, world_fmt *world, long locus, long maxrep, long numpop);
 extern boolean jc_combine (world_fmt *world);
+extern void jc_remove_files (world_fmt *world);
 extern boolean jc_fill_histogram (world_fmt *world, bayeshistogram_fmt *hist);
 extern void jc_print_note (world_fmt *world, FILE *out);
 extern long jc_mcerr_rows (world_fmt *world, jc_mcerr_row **rows);

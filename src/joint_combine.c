@@ -93,6 +93,18 @@ extern const MPI_Datatype mpisizeof;
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+#include <zlib.h>
+#endif
+
+/* joint-combination files (jc_fh_open below) */
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+typedef gzFile jc_fh;
+#define JC_FSUFFIX ".gz"
+#else
+typedef FILE *jc_fh;
+#define JC_FSUFFIX ""
+#endif
 
 #define JC_MAXSAMPLES 4000   /* per locus used in the combination for two populations
                                  (at 200 loci, 1000 gave 95% coverage of 0.4 for an M,
@@ -1351,7 +1363,7 @@ jc_prefix (world_fmt *world)
 static void
 jc_filename (world_fmt *world, long locus, long rep, char *name)
 {
-  snprintf (name, LINESIZE, "%s.joint.%ld.%ld", jc_prefix (world), locus, rep);
+  snprintf (name, LINESIZE, "%s.joint.%ld.%ld" JC_FSUFFIX, jc_prefix (world), locus, rep);
 }
 
 /* wall clock (debug timing) */
@@ -1467,9 +1479,136 @@ typedef struct
   long nloci_used, tmin, tmax;
 } jc_store;
 
-static FILE *jc_file = NULL;
+/* file mode: one file of rows per locus and replicate, gzip-compressed when
+   zlib is there (<outfile>.joint.<locus>.<rep>.gz, 2.4 times smaller), each
+   row flushed so that the master can read a file a worker still holds open
+   and recover=YES keeps the rows of an interrupted run. A failed write stops
+   the run (a full disk left files with a header only, and the joint then
+   used the loci it could read, 2026-11-28). The files are removed after the
+   combination unless MIGRATE_JC_KEEPFILES is set. */
+static jc_fh jc_file = NULL;
 static long jc_file_locus = -1;
 static long jc_file_rep = -1;
+
+static jc_fh
+jc_fh_open (const char *name, const char *mode)
+{
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+  return gzopen (name, mode);   /* also reads files without compression */
+#else
+  return fopen (name, mode);
+#endif
+}
+
+static int
+jc_fh_close (jc_fh f)
+{
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+  return gzclose (f) == Z_OK ? 0 : -1;
+#else
+  return fclose (f);
+#endif
+}
+
+/* one complete line (with its newline) into *buf; -1 at the end or at a
+   truncated last line */
+static long
+jc_fh_getline (jc_fh f, char **buf, long *cap)
+{
+  long n = 0;
+  if (*cap < 4096)
+    {
+      *cap = 4096;
+      *buf = (char *) myrealloc (*buf, (size_t) *cap);
+    }
+  for (;;)
+    {
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+      if (gzgets (f, *buf + n, (int) (*cap - n)) == NULL)
+        return -1;
+#else
+      if (fgets (*buf + n, (int) (*cap - n), f) == NULL)
+        return -1;
+#endif
+      n += (long) strlen (*buf + n);
+      if (n > 0 && (*buf)[n - 1] == '\n')
+        return n;
+      if (n < *cap - 1)
+        return -1;   /* the end of the file inside a line */
+      *cap *= 2;
+      *buf = (char *) myrealloc (*buf, (size_t) *cap);
+    }
+}
+
+static void
+jc_fh_write (const char *s, long len, const char *what)
+{
+  boolean ok;
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+  ok = gzwrite (jc_file, s, (unsigned) len) == (int) len && gzflush (jc_file, Z_SYNC_FLUSH) == Z_OK;
+#else
+  ok = fwrite (s, 1, (size_t) len, jc_file) == (size_t) len && fflush (jc_file) == 0;
+#endif
+  if (!ok)
+    usererror ("could not write the joint-combination file %s (disk full or quota exceeded?)\n", what);
+}
+
+/* open the file of a locus and replicate for writing; recover=YES keeps its
+   complete rows (copied into a fresh file: a gzip stream that a crash cut
+   off cannot be continued) */
+static void
+jc_fh_open_write (const char *name, boolean recover)
+{
+  char tmp[LINESIZE + 8];
+  jc_fh old = recover ? jc_fh_open (name, "rb") : NULL;
+#if defined(HAVE_ZLIB) || defined(JC_ZLIB)
+  const char *wmode = "wb6";
+#else
+  const char *wmode = "w";
+#endif
+  if (old == NULL)
+    {
+      if ((jc_file = jc_fh_open (name, wmode)) == NULL)
+        usererror ("could not open the joint-combination file %s\n", name);
+      return;
+    }
+  snprintf (tmp, sizeof (tmp), "%s.tmp", name);
+  if ((jc_file = jc_fh_open (tmp, wmode)) == NULL)
+    usererror ("could not open the joint-combination file %s\n", tmp);
+  char *line = NULL;
+  long cap = 0, n;
+  while ((n = jc_fh_getline (old, &line, &cap)) > 0)
+    jc_fh_write (line, n, tmp);
+  myfree (line);
+  jc_fh_close (old);
+  if (rename (tmp, name) != 0)
+    usererror ("could not rename %s to %s\n", tmp, name);
+}
+
+/// file mode: remove the joint-combination files after the combination
+/// (MIGRATE_JC_KEEPFILES keeps them, e.g. for MIGRATE_JC_READPREFIX)
+void
+jc_remove_files (world_fmt *world)
+{
+  const long reps = (world->options->replicate && world->options->replicatenum > 0)
+    ? world->options->replicatenum : 1;
+  long locus, r;
+  char name[LINESIZE];
+  if (!jc_file_mode (world) || getenv ("MIGRATE_JC_KEEPFILES") != NULL)
+    return;
+  if (jc_file != NULL)
+    {
+      jc_fh_close (jc_file);
+      jc_file = NULL;
+      jc_file_locus = jc_file_rep = -1;
+    }
+  for (locus = 0; locus < world->loci; locus++)
+    for (r = 0; r < reps; r++)
+      {
+        jc_filename (world, locus, r, name);
+        remove (name);
+      }
+}
 
 static jc_store *
 jc_get_store (world_fmt *world, long nrow)
@@ -2823,24 +2962,34 @@ jc_record_sample (world_fmt *world)
       if (jc_file == NULL || jc_file_locus != world->locus || jc_file_rep != world->rep)
         {
           char name[LINESIZE];
-          if (jc_file != NULL)
-            fclose (jc_file);
+          if (jc_file != NULL && jc_fh_close (jc_file) != 0)
+            usererror ("could not close a joint-combination file (disk full or quota exceeded?)\n");
           jc_filename (world, world->locus, world->rep, name);
           /* recover=YES continues a replicate that a crash interrupted:
              keep the rows written before (a fresh run starts the file) */
-          jc_file = fopen (name, jc_recover ? "a" : "w");
+          jc_fh_open_write (name, jc_recover);
           jc_file_locus = world->locus;
           jc_file_rep = world->rep;
         }
-      if (jc_file != NULL)
-        {
-          for (i = 0; i < ly.nrow; i++)
-            fprintf (jc_file, i ? " %.17g" : "%.17g", st[i]);
-          for (i = 0; i < JML_SPW * nsp; i++)   /* Mittag-Leffler: the spells */
-            fprintf (jc_file, " %.17g", spells[i]);
-          fprintf (jc_file, "\n");
-          fflush (jc_file);
-        }
+      {
+        static char *line = NULL;
+        static long cap = 0;
+        const long need = 26 * (ly.nrow + JML_SPW * nsp) + 2;
+        long len = 0;
+        char name[LINESIZE];
+        if (need > cap)
+          {
+            cap = 2 * need;
+            line = (char *) myrealloc (line, (size_t) cap);
+          }
+        for (i = 0; i < ly.nrow; i++)
+          len += snprintf (line + len, (size_t) (cap - len), i ? " %.17g" : "%.17g", st[i]);
+        for (i = 0; i < JML_SPW * nsp; i++)   /* Mittag-Leffler: the spells */
+          len += snprintf (line + len, (size_t) (cap - len), " %.17g", spells[i]);
+        line[len++] = '\n';
+        jc_filename (world, world->locus, world->rep, name);
+        jc_fh_write (line, len, name);
+      }
     }
   else
     {
@@ -5257,6 +5406,8 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
     ? world->options->replicatenum : 1;
   long n = 0, r, i, row = 0, kept = 0, ra = 0, rlen = 0, mi = 0;
   double *buf = (double *) mycalloc ((size_t) nrow, sizeof (double));
+  char *line = NULL;
+  long linecap = 0;
   for (int pass = 0; pass < 2; pass++)
     {
       long keep = 0;
@@ -5275,18 +5426,27 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
       for (r = 0; r < reps; r++)
         {
           char name[LINESIZE];
-          FILE *f;
+          jc_fh f;
+          long len;
           jc_filename (world, locus, r, name);
           if (getenv ("MIGRATE_JC_READPREFIX") != NULL)   /* experiments: rows from elsewhere */
-            snprintf (name, LINESIZE, "%s.joint.%ld.%ld", getenv ("MIGRATE_JC_READPREFIX"), locus, r);
-          if ((f = fopen (name, "r")) == NULL)
-            continue;
-          for (;;)
-            {
+            snprintf (name, LINESIZE, "%s.joint.%ld.%ld" JC_FSUFFIX, getenv ("MIGRATE_JC_READPREFIX"), locus, r);
+          if ((f = jc_fh_open (name, "rb")) == NULL)
+            {   /* files of runs before 7.0.142: not compressed */
+              name[strlen (name) - strlen (JC_FSUFFIX)] = '\0';
+              if ((f = jc_fh_open (name, "rb")) == NULL)
+                continue;
+            }
+          while ((len = jc_fh_getline (f, &line, &linecap)) > 0)
+            {   /* one row per line: the statistics, then the spells */
               long k;
-              for (i = 0; i < nrow; i++)
-                if (fscanf (f, "%lf", &buf[i]) != 1)
-                  break;
+              char *pos = line, *end;
+              for (i = 0; i < nrow; i++, pos = end)
+                {
+                  buf[i] = strtod (pos, &end);
+                  if (end == pos)
+                    break;
+                }
               if (i < nrow)
                 break;
               k = jc_row_nsp (ly, buf);   /* Mittag-Leffler: the spells follow */
@@ -5295,9 +5455,12 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
                   spbuf = 2 * k + 256;
                   spl = (double *) myrealloc (spl, sizeof (double) * (size_t) (JML_SPW * spbuf));
                 }
-              for (i = 0; i < JML_SPW * k; i++)
-                if (fscanf (f, "%lf", &spl[i]) != 1)
-                  break;
+              for (i = 0; i < JML_SPW * k; i++, pos = end)
+                {
+                  spl[i] = strtod (pos, &end);
+                  if (end == pos)
+                    break;
+                }
               if (i < JML_SPW * k)
                 break;
               if (pass == 0)
@@ -5318,11 +5481,12 @@ jc_read_locus_files (world_fmt *world, const jc_layout *ly, long locus, jc_locus
                 }
               row++;
             }
-          fclose (f);
+          jc_fh_close (f);
         }
     }
   myfree (buf);
   myfree (spl);
+  myfree (line);
   if (kept == 0 && L->st != NULL)
     {
       myfree (L->st);

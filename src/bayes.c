@@ -6646,7 +6646,9 @@ void bayes_combine_loci(world_fmt * world)
   // product of per-locus marginals for every model it handles; the product
   // is kept in histogram[loci + 1] and reported next to it ("All", "Joint")
   bayes->jointrow = FALSE;
-  if (jc_combine(world))
+  boolean jc_ok = jc_combine(world);
+  jc_remove_files(world);   /* file mode: the rows are no longer needed */
+  if (jc_ok)
     {
       bayeshistogram_fmt *old = &bayes->histogram[loci + 1];
       old->binsum = target->binsum;

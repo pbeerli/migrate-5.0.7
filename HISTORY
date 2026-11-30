@@ -12,6 +12,19 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+November 29  Migrate 6.1.118 Mittag-Leffler joint with skyline segments: the Newton
+             steps of the inner integral were clipped per coordinate and could
+             point downhill, and a multiplier at its bound (|log tau| = 8) had
+             no finite mode; the per-row normalizers were off by up to 79 log
+             units, a few rows dominated, and the joint ran its full budget
+             (63 min at 3000 samples, multipliers biased upward). Steps now
+             keep their direction and the multipliers use a logit map inside
+             the bound (now 34 min, Joint ML within 1 log unit of the exact
+             rule).
+             Joint-combination files (bayes-allfile=YES) are gzip-compressed,
+             removed after the combination (MIGRATE_JC_KEEPFILES keeps them),
+             and a failed write stops the run (a full disk silently dropped
+             loci from the Joint).
 November 28  Migrate 6.1.117 Mittag-Leffler alpha in the joint combination also with skyline
              segments (Theta multipliers; Laplace approximation above 3
              dimensions). The event histogram (mig-histogram) grew without limit
