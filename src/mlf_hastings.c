@@ -64,6 +64,13 @@
 
 /* one event of a genealogy above the origin: the interval ending at the
    event has k[] lineages per population */
+/* log density of an ML event at zero waiting time. The density diverges as
+   t^(alpha - 1) at 0, so two events at exactly the same time (a floating-point
+   tie from a proposal) gave log p(G) = +inf: such a genealogy was always
+   accepted and the chain stayed there. A tie has probability 0, so it gets
+   density 0 and is rejected. */
+#define MLH_LOG0 ((double) -HUGE)
+
 typedef struct
 {
   double age;
@@ -157,6 +164,57 @@ static void mlh_from_tl(mlh_list *L, timelist_fmt *tv, double s, long numpop)
     }
 }
 
+/* ---- log-space helpers (2026-11-30): with growth exp(g t) overflows for
+   g t > 709 (inf - inf gave NaN densities) and the Mittag-Leffler table
+   fails for arguments beyond 1e200, so rates and rescaled times are carried
+   as logs ---- */
+
+/* log(e^x + e^y) */
+static double mlh_lse(double x, double y)
+{
+  if (x == -HUGE_VAL)
+    return y;
+  if (y == -HUGE_VAL)
+    return x;
+  return (x > y) ? x + log1p(exp(y - x)) : y + log1p(exp(x - y));
+}
+
+static double mlh_log(double x)
+{
+  return (x > 0.0) ? log(x) : -HUGE_VAL;
+}
+
+/* -e^x, at least -HUGE */
+static double mlh_negexp(double x)
+{
+  return (x > log(HUGE)) ? MLH_LOG0 : -exp(x);
+}
+
+/* log(expm1(g d) / g) for d > 0 (positive for either sign of g) */
+static double mlh_lexpm1g(double g, double d)
+{
+  const double x = g * d;
+  if (x == 0.0)
+    return log(d);
+  if (x > 0.0)
+    return ((x > 30.0) ? x + log1p(-exp(-x)) : log(expm1(x))) - log(g);
+  return log(-expm1(x)) - log(-g);
+}
+
+/* log E_{alpha,beta}(-x), x = e^lx, beta 1 or alpha. Beyond 1e50 the
+   leading term of the asymptotic series (Podlubny 1999, Thm 1.4):
+   E_a(-x) ~ x^-1 / Gamma(1 - a), E_{a,a}(-x) ~ a x^-2 / Gamma(1 - a) */
+#define MLH_LXBIG 115.0
+static double mlh_logE(double alpha, double beta, double lx)
+{
+  if (lx == -HUGE_VAL)
+    return -lgamma(beta);
+  if (lx > MLH_LXBIG)
+    return (beta == 1.0) ? -lx - lgamma(1.0 - alpha)
+      : log(alpha) - 2.0 * lx - lgamma(1.0 - alpha);
+  return creal(mittag_leffler(alpha, beta, -exp(lx)));
+}
+
 /* ---- waiting-time densities ---- */
 static double mlh_logS(double lambda, double alpha, double t)
 {
@@ -164,15 +222,17 @@ static double mlh_logS(double lambda, double alpha, double t)
     return 0.0;
   if (alpha >= 1.0)
     return -lambda * t;
-  return creal(mittag_leffler(alpha, 1.0, -lambda * pow(t, alpha)));
+  return mlh_logE(alpha, 1.0, log(lambda) + alpha * log(t));
 }
 
 static double mlh_logf(double lambda, double alpha, double t)
 {
   if (alpha >= 1.0)
     return log(lambda) - lambda * t;
+  if (t <= 0.0)
+    return MLH_LOG0;
   return log(lambda) + (alpha - 1.0) * log(t)
-    + creal(mittag_leffler(alpha, alpha, -lambda * pow(t, alpha)));
+    + mlh_logE(alpha, alpha, log(lambda) + alpha * log(t));
 }
 
 double mlh_alpha(world_fmt *world, long pop)
@@ -250,6 +310,22 @@ double mlh_rate(world_fmt *world, double lambda, double alpha)
     }
 }
 
+/* log mlh_rate() from log lambda */
+static double mlh_lograte(world_fmt *world, double ll, double alpha)
+{
+  if (alpha >= 1.0 || ll == -HUGE_VAL)
+    return ll;
+  switch (world->options->mlscale)
+    {
+    case ML_SCALE_LOCUS:
+      return ll + (alpha - 1.0) * mlh_logc(world);
+    case ML_SCALE_INVARIANT:
+      return alpha * ll;
+    default:
+      return ll;
+    }
+}
+
 /* growth: a clock with rate lambda0 exp(g t) becomes one with rate
    *lam0 exp(*g t) (for INVARIANT (lambda0 exp(g t))^a) */
 void mlh_rate_growth(world_fmt *world, double *lam0, double *g, double alpha)
@@ -321,77 +397,93 @@ static double mlh_div_logp(world_fmt *world, const mlh_list *L, double start)
 }
 
 /* ML survival and density of a clock that has run for rescaled time u,
-   u = int lambda(s)^(1/alpha) ds; lam_end is the rate at the end */
-static double mlh_logS_u(double u, double alpha)
+   u = int lambda(s)^(1/alpha) ds, given as lu = log u; lle is the log of
+   the (scaled) rate at the end */
+static double mlh_logS_u(double lu, double alpha)
 {
-  if (u <= 0.0)
+  if (lu == -HUGE_VAL)
     return 0.0;
   if (alpha >= 1.0)
-    return -u;
-  return creal(mittag_leffler(alpha, 1.0, -pow(u, alpha)));
+    return mlh_negexp(lu);
+  return mlh_logE(alpha, 1.0, alpha * lu);
 }
 
-static double mlh_logf_u(double u, double lam_end, double alpha)
+static double mlh_logf_u(double lu, double lle, double alpha)
 {
+  if (lu == -HUGE_VAL || lle == -HUGE_VAL)
+    return MLH_LOG0;
   if (alpha >= 1.0)
-    return log(lam_end) - u;
-  return (alpha - 1.0) * log(u) + log(lam_end) / alpha
-    + creal(mittag_leffler(alpha, alpha, -pow(u, alpha)));
+    return lle + mlh_negexp(lu);
+  return (alpha - 1.0) * lu + lle / alpha + mlh_logE(alpha, alpha, alpha * lu);
 }
 
-/* u = int_a^b (A exp(g s) + B)^(1/alpha) ds */
-static double mlh_u_growth(double A, double B, double g, double alpha,
+/* log u, u = int_a^b (A exp(g s) + B)^(1/alpha) ds */
+static double mlh_lu_growth(double A, double B, double g, double alpha,
                            double a, double b)
 {
   static const double x8[4] = {0.1834346424956498, 0.5255324099163290,
                                0.7966664774136267, 0.9602898564975363};
   static const double w8[4] = {0.3626837833783620, 0.3137066458778873,
                                0.2223810344533745, 0.1012285362903763};
-  double u = 0.0, lo, h, mid;
-  long n, j, i;
+  const double lA = mlh_log(A), lB = mlh_log(B), d = b - a;
+  double m = -HUGE_VAL, sum = 0.0, h, mid;
+  long n, j, i, side;
   if (b <= a)
-    return 0.0;
+    return -HUGE_VAL;
   if (alpha >= 1.0)
-    return (g != 0.0 ? A * exp(g * a) * expm1(g * (b - a)) / g : A * (b - a)) + B * (b - a);
+    return mlh_lse((A > 0.0) ? lA + g * a + mlh_lexpm1g(g, d) : -HUGE_VAL, lB + log(d));
   if (A <= 0.0)
-    return pow(B, 1.0 / alpha) * (b - a);
-  if (B <= 0.0 || g == 0.0)
-    {
-      if (g == 0.0)
-        return pow(A + B, 1.0 / alpha) * (b - a);
-      return pow(A, 1.0 / alpha) * alpha / g * exp(g * a / alpha) * expm1(g * (b - a) / alpha);
-    }
+    return lB / alpha + log(d);
+  if (g == 0.0)
+    return log(A + B) / alpha + log(d);
+  if (B <= 0.0)
+    return (lA + g * a) / alpha + mlh_lexpm1g(g / alpha, d);
   /* Gauss-Legendre (8 points) on pieces over which exp(g s / alpha)
-     changes by at most a factor e^0.25 */
-  n = (long) ceil(fabs(g) * (b - a) / alpha / 0.25);
+     changes by at most a factor e^0.25; the sum is kept relative to its
+     largest term m */
+  n = (long) ceil(fabs(g) * d / alpha / 0.25);
   if (n < 1)
     n = 1;
   if (n > 4000)
     n = 4000;
-  h = (b - a) / n;
+  h = d / n;
   for (j = 0; j < n; j++)
     {
-      lo = a + j * h;
-      mid = lo + 0.5 * h;
+      mid = a + (j + 0.5) * h;
       for (i = 0; i < 4; i++)
-        {
-          double d = 0.5 * h * x8[i];
-          u += w8[i] * (pow(A * exp(g * (mid - d)) + B, 1.0 / alpha)
-                        + pow(A * exp(g * (mid + d)) + B, 1.0 / alpha));
-        }
+        for (side = -1; side <= 1; side += 2)
+          {
+            const double v = mlh_lse(lA + g * (mid + side * 0.5 * h * x8[i]), lB) / alpha;
+            if (v > m)
+              {
+                sum = sum * exp(m - v) + w8[i];
+                m = v;
+              }
+            else
+              sum += w8[i] * exp(v - m);
+          }
     }
-  return 0.5 * h * u;
+  return log(0.5 * h) + m + log(sum);
 }
 
-/* u = int mlh_rate(A exp(g s) + B)^(1/alpha) ds over [a, b] */
-static double mlh_u_scaled(world_fmt *world, double A, double B, double g, double alpha,
+/* log u, u = int mlh_rate(A exp(g s) + B)^(1/alpha) ds over [a, b] */
+static double mlh_lu_scaled(world_fmt *world, double A, double B, double g, double alpha,
                            double a, double b)
 {
   if (alpha >= 1.0 || world->options->mlscale == ML_SCALE_SITE)
-    return mlh_u_growth(A, B, g, alpha, a, b);
+    return mlh_lu_growth(A, B, g, alpha, a, b);
   if (world->options->mlscale == ML_SCALE_INVARIANT)
-    return mlh_u_growth(A, B, g, 1.0, a, b);
-  return exp((alpha - 1.0) / alpha * mlh_logc(world)) * mlh_u_growth(A, B, g, alpha, a, b);
+    return mlh_lu_growth(A, B, g, 1.0, a, b);
+  return (alpha - 1.0) / alpha * mlh_logc(world) + mlh_lu_growth(A, B, g, alpha, a, b);
+}
+
+/* log(A exp(g a0) expm1(g dt) / g + B dt), the u of the INVARIANT-scale
+   joint (joint_ml.c) */
+double mlh_logu_exp(double A, double B, double g, double a0, double dt)
+{
+  if (dt <= 0.0)
+    return -HUGE_VAL;
+  return mlh_lse((A > 0.0) ? log(A) + g * a0 + mlh_lexpm1g(g, dt) : -HUGE_VAL, mlh_log(B) + log(dt));
 }
 
 /* skyline=PARAM segment containing time t (0 without segments); the
@@ -553,6 +645,8 @@ static double mlh_interval(world_fmt *world, double dt, const long *k,
     : mlh_migrate(world, e->above, e->below);
   if (alpha >= 1.0)
     return log(rate) - lam * dt;
+  if (dt <= 0.0)
+    return MLH_LOG0;
   return (alpha - 1.0) * log(dt)
     + creal(mittag_leffler(alpha, alpha, -lam * pow(dt, alpha))) + log(rate);
 }
@@ -605,16 +699,16 @@ double mlh_gstart(world_fmt *world, long pop, long seg)
   return world->times[seg];
 }
 
-/* rescaled time of pop's clock with kp lineages from a to b; the rate
+/* log rescaled time of pop's clock with kp lineages from a to b; the rate
    changes at skyline=PARAM segment boundaries (the clock does not restart
    there) and, with growth, continuously */
-static double mlh_u_spell(world_fmt *world, long pop, long kp, double a, double b)
+static double mlh_lu_spell(world_fmt *world, long pop, long kp, double a, double b)
 {
   const double alpha = mlh_alpha(world, pop);
   const double g = mlh_growth(world, pop);
   long s = mlh_seg(world, a), last = mlh_seg(world, b);
   const boolean gated = mlh_gated(world);
-  double u = 0.0;
+  double u = -HUGE_VAL;
   for (; s <= last; s++)
     {
       double x = (s == mlh_seg(world, a)) ? a : world->times[s];
@@ -623,12 +717,12 @@ static double mlh_u_spell(world_fmt *world, long pop, long kp, double a, double 
       const double t0 = (g != 0.0) ? mlh_gstart(world, pop, s) : 0.0;
       if (gated)   /* alpha = 1: u is additive, the migration part per route */
         {
-          u += mlh_u_scaled(world, A, 0.0, g, alpha, x - t0, y - t0)
-            + ((kp > 0) ? kp * mlh_migexp_s(world, pop, s, x, y) : 0.0);
+          u = mlh_lse(mlh_lse(u, mlh_lu_scaled(world, A, 0.0, g, alpha, x - t0, y - t0)),
+                      (kp > 0) ? mlh_log(kp * mlh_migexp_s(world, pop, s, x, y)) : -HUGE_VAL);
           continue;
         }
       double B = (kp > 0) ? kp * mlh_migtotal_s(world, pop, s) : 0.0;
-      u += mlh_u_scaled(world, A, B, g, alpha, x - t0, y - t0);
+      u = mlh_lse(u, mlh_lu_scaled(world, A, B, g, alpha, x - t0, y - t0));
     }
   return u;
 }
@@ -650,7 +744,7 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
       if (e->type == 'c' || e->type == 'm')
         {
           const long s = mlh_seg(world, e->age);
-          double alpha, g, A, B, lam_end, rate;
+          double alpha, g, A, B, lle, lrate;
           x = e->below;
           alpha = mlh_alpha(world, x);
           g = mlh_growth(world, x);
@@ -664,12 +758,12 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
           else
             B = kb[x] * mlh_migtotal_s(world, x, s);
           const double gt = (g != 0.0) ? g * (e->age - mlh_gstart(world, x, s)) : 0.0;
-          lam_end = A * exp(gt) + B;
-          rate = (e->type == 'c') ? mlh_pairrate_s(world, x, s) * exp(gt)
-            : mlh_migrate_s(world, e->above, x, s);
-          logp += mlh_logf_u(mlh_u_spell(world, x, kb[x], a[x], e->age),
-                             mlh_rate(world, lam_end, alpha), alpha)
-            - log(lam_end) + log(rate);
+          lle = mlh_lse(mlh_log(A) + gt, mlh_log(B));
+          lrate = (e->type == 'c') ? mlh_log(mlh_pairrate_s(world, x, s)) + gt
+            : mlh_log(mlh_migrate_s(world, e->above, x, s));
+          logp += (lle == -HUGE_VAL || lrate == -HUGE_VAL) ? MLH_LOG0
+            : mlh_logf_u(mlh_lu_spell(world, x, kb[x], a[x], e->age),
+                         mlh_lograte(world, lle, alpha), alpha) - lle + lrate;
           a[x] = e->age;
         }
       for (pop = 0; pop < numpop; pop++)
@@ -677,7 +771,7 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
           if (pop == x || (ka != NULL && ka[pop] == kb[pop]) || (ka == NULL && kb[pop] == 0))
             continue;
           if (ka != NULL)   /* censored */
-            logp += mlh_logS_u(mlh_u_spell(world, pop, kb[pop], a[pop], e->age),
+            logp += mlh_logS_u(mlh_lu_spell(world, pop, kb[pop], a[pop], e->age),
                                mlh_alpha(world, pop));
           a[pop] = e->age;
         }
@@ -716,19 +810,18 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
             {           /* coalescence part of the rate grows as exp(g t) */
               double A = kb[x] * (kb[x] - 1) * mlh_pairrate(world, x) / 2.0;
               double B = kb[x] * mlh_migtotal(world, x);
-              double lam_end = A * exp(g * e->age) + B;
-              if (e->type == 'c')
-                rate *= exp(g * e->age);
-              logp += mlh_logf_u(mlh_u_scaled(world, A, B, g, alpha, a[x], e->age),
-                                 mlh_rate(world, lam_end, alpha), alpha)
-                - log(lam_end) + log(rate);
+              double lle = mlh_lse(log(A) + g * e->age, mlh_log(B));
+              double lrate = mlh_log(rate) + ((e->type == 'c') ? g * e->age : 0.0);
+              logp += (lrate == -HUGE_VAL) ? MLH_LOG0
+                : mlh_logf_u(mlh_lu_scaled(world, A, B, g, alpha, a[x], e->age),
+                             mlh_lograte(world, lle, alpha), alpha) - lle + lrate;
             }
           else if (alpha >= 1.0)
             logp += log(rate) - lam * dt;
           else
             {           /* f(dt) rate / lam, f the density of the scaled clock */
               const double lams = mlh_rate(world, lam, alpha);
-              logp += (alpha - 1.0) * log(dt) + log(lams / lam)
+              logp += (dt <= 0.0) ? MLH_LOG0 : (alpha - 1.0) * log(dt) + log(lams / lam)
                 + creal(mittag_leffler(alpha, alpha, -lams * pow(dt, alpha))) + log(rate);
             }
           a[x] = e->age;
@@ -741,7 +834,7 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
             {
               const double g = mlh_growth(world, pop);
               if (g != 0.0 && kb[pop] > 1)
-                logp += mlh_logS_u(mlh_u_scaled(world, kb[pop] * (kb[pop] - 1) * mlh_pairrate(world, pop) / 2.0,
+                logp += mlh_logS_u(mlh_lu_scaled(world, kb[pop] * (kb[pop] - 1) * mlh_pairrate(world, pop) / 2.0,
                                                 kb[pop] * mlh_migtotal(world, pop), g,
                                                 mlh_alpha(world, pop), a[pop], e->age),
                                    mlh_alpha(world, pop));
@@ -849,30 +942,32 @@ double mlh_spells_logp(world_fmt *world, const double *sp, long n)
           const double A = (k > 1) ? k * (k - 1) * mlh_pairrate_s(world, pop, sb) / 2.0 : 0.0;
           const double B = k * mlh_migtotal_s(world, pop, sb);
           const double gt = (g != 0.0) ? g * (age - mlh_gstart(world, pop, sb)) : 0.0;
-          const double u = mlh_u_spell(world, pop, k, a0, age);
+          const double u = mlh_lu_spell(world, pop, k, a0, age);
           if (kind == 0)
             logp += mlh_logS_u(u, alpha);
           else
             {
-              const double lam_end = A * exp(gt) + B;
-              const double rate = (kind == 1) ? mlh_pairrate_s(world, pop, sb) * exp(gt)
-                : mlh_migrate_s(world, kind - 2, pop, sb);
-              logp += mlh_logf_u(u, mlh_rate(world, lam_end, alpha), alpha) - log(lam_end) + log(rate);
+              const double lle = mlh_lse(mlh_log(A) + gt, mlh_log(B));
+              const double lrate = (kind == 1) ? mlh_log(mlh_pairrate_s(world, pop, sb)) + gt
+                : mlh_log(mlh_migrate_s(world, kind - 2, pop, sb));
+              logp += (lle == -HUGE_VAL || lrate == -HUGE_VAL) ? MLH_LOG0
+                : mlh_logf_u(u, mlh_lograte(world, lle, alpha), alpha) - lle + lrate;
             }
           continue;
         }
       if (g != 0.0 && k > 1)
         {
           const double A = k * (k - 1) * mlh_pairrate(world, pop) / 2.0, B = k * mlh_migtotal(world, pop);
-          const double u = mlh_u_scaled(world, A, B, g, alpha, a0, a0 + dt);
+          const double u = mlh_lu_scaled(world, A, B, g, alpha, a0, a0 + dt);
           if (kind == 0)
             logp += mlh_logS_u(u, alpha);
           else
             {
-              const double lam_end = A * exp(g * (a0 + dt)) + B;
-              const double rate = (kind == 1) ? mlh_pairrate(world, pop) * exp(g * (a0 + dt))
-                : mlh_migrate(world, kind - 2, pop);
-              logp += mlh_logf_u(u, mlh_rate(world, lam_end, alpha), alpha) - log(lam_end) + log(rate);
+              const double lle = mlh_lse(log(A) + g * (a0 + dt), mlh_log(B));
+              const double lrate = (kind == 1) ? mlh_log(mlh_pairrate(world, pop)) + g * (a0 + dt)
+                : mlh_log(mlh_migrate(world, kind - 2, pop));
+              logp += (lrate == -HUGE_VAL) ? MLH_LOG0
+                : mlh_logf_u(u, mlh_lograte(world, lle, alpha), alpha) - lle + lrate;
             }
           continue;
         }
@@ -1023,7 +1118,42 @@ double mlh_probg_treetimes(world_fmt *world)
         myfree(keep);
         myfree(b);
       }
-    return mlh_logp_perpop(world, &L, a) + mlh_div_logp(world, &L, a0);
+    {
+      const double lp = mlh_logp_perpop(world, &L, a) + mlh_div_logp(world, &L, a0);
+      if (getenv("MIGRATE_MLH_A1CHECK") != NULL)
+        {   /* every alpha 1: the density must equal probg_treetimes_local() */
+          static long nchk = 0;
+          static double worst = 0.0;
+          boolean all1 = TRUE;
+          for (pop = 0; pop < numpop; pop++)
+            if (mlh_alpha(world, pop) < 1.0)
+              all1 = FALSE;
+          if (all1)
+            {
+              const double x2 = probg_treetimes_local(world, world->treetimes);
+              nchk++;
+              if (fabs(lp - x2) > worst)
+                {
+                  worst = fabs(lp - x2);
+                  fprintf(stderr, "MLH_A1CHECK %ld: mlh %.10g local %.10g diff %g (g %g)\n",
+                          nchk, lp, x2, lp - x2, mlh_growth(world, 0));
+                }
+            }
+        }
+      if (!isfinite(lp) && getenv("MIGRATE_MLH_INFCHECK") != NULL)
+        {
+          static long shown = 0;
+          long i;
+          if (shown++ < 3)
+            {
+              fprintf(stderr, "MLH_INFCHECK logp %g locus %ld, %ld events:\n", lp, world->locus, L.n);
+              for (i = 0; i < L.n; i++)
+                fprintf(stderr, "  %c %ld->%ld age %.17g dt %.3g\n", L.ev[i].type, L.ev[i].below,
+                        L.ev[i].above, L.ev[i].age, i > 0 ? L.ev[i].age - L.ev[i - 1].age : 0.0);
+            }
+        }
+      return lp;
+    }
   }
 #endif
 }
@@ -1110,9 +1240,9 @@ static double mlh_clocks_s(world_fmt *world, long pop, long kcoal, long which,
   double logq;
   if (g != 0.0 && lc > 0.0)
     {                   /* coalescence rate lc exp(g t) (proposal: time_to_coalescence) */
-      double u = mlh_u_scaled(world, lc, 0.0, g, alpha, t0, t0 + dt);
+      double u = mlh_lu_scaled(world, lc, 0.0, g, alpha, t0, t0 + dt);
       if (which == -1)
-        logq = mlh_logf_u(u, mlh_rate(world, lc * exp(g * (t0 + dt)), alpha), alpha);
+        logq = mlh_logf_u(u, mlh_lograte(world, log(lc) + g * (t0 + dt), alpha), alpha);
       else
         logq = mlh_logS_u(u, alpha);
     }
@@ -1424,7 +1554,9 @@ double mlh_log_correction(world_fmt *world, proposal_fmt *proposal,
 #ifdef MIGRATE_MLH_VERIFY
   mlh_verify_record(world, logp_new - logp_old, logq_old - logq_new);
 #endif
-  if (logq_old <= -HUGE / 2.0)
+  /* G' with density 0 (an event tie, MLH_LOG0) is rejected; its proposal
+     density can be 0 as well, and the two would cancel */
+  if (logq_old <= -HUGE / 2.0 || logp_new <= -HUGE / 2.0)
     return (double) -HUGE;
   return (logp_new - logp_old) + (logq_old - logq_new);
 }

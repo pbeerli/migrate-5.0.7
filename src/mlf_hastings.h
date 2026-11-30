@@ -12,6 +12,7 @@ extern double mlh_probg_treetimes(world_fmt *world);
 extern double mlh_alpha(world_fmt *world, long pop);
 extern double mlh_locus_sites(world_fmt *world, long locus);
 extern double mlh_rate(world_fmt *world, double lambda, double alpha);
+extern double mlh_logu_exp(double A, double B, double g, double a0, double dt);
 extern void mlh_rate_growth(world_fmt *world, double *lam0, double *g, double alpha);
 extern double mlh_gstart(world_fmt *world, long pop, long seg);
 extern long mlh_count_events(world_fmt *world);

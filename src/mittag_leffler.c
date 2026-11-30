@@ -710,13 +710,23 @@ double propose_new_mlftime_growth(double theta, double alpha, double r1, double 
 double propose_new_mlftime_growthrate(double lam0, double alpha, double g, double t0)
 {
   double u = propose_new_mlftime(1.0, alpha, UNIF_RANDUM(), UNIF_RANDUM());
-  double a;
-  if (u >= (double) HUGE || lam0 <= 0.0)
+  double la, l1p, a;
+  if (u >= (double) HUGE || !(u > 0.0) || lam0 <= 0.0)
     return (double) HUGE;
-  a = u * g / (alpha * pow(lam0, 1.0 / alpha) * exp(g * t0 / alpha));
-  if (a <= -1.0 || isnan(a))
+  /* dt = alpha log1p(x) / g, x = u g / (alpha lam0^(1/alpha) exp(g t0 / alpha)),
+     with x in log space: exp(g t0 / alpha) overflows for large g t0 */
+  la = log(u) + log(fabs(g)) - log(alpha) - log(lam0) / alpha - g * t0 / alpha;
+  if (g > 0.0)
+    l1p = (la > 30.0) ? la + log1p(exp(-la)) : log1p(exp(la));
+  else
+    {
+      if (la >= 0.0)    /* x <= -1: the clock never fires */
+        return (double) HUGE;
+      l1p = log1p(-exp(la));
+    }
+  a = alpha * l1p / g;
+  if (isnan(a))
     return (double) HUGE;
-  a = alpha * log1p(a) / g;
   return (a < 0.0) ? 0.0 : a;
 }
 

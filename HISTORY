@@ -12,6 +12,16 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+November 30  Migrate 6.1.119 Mittag-Leffler with growth: rates and rescaled times are
+             computed in log space and the Mittag-Leffler function uses its
+             asymptotic form beyond 1e50; exp(g t) overflowed, gave NaN
+             densities and stopped the scaler move. A genealogy with two events
+             at the same time (a floating-point tie) has density 0 instead of
+             +inf, which had frozen chains. A rejected scaler move restores
+             the node times exactly.
+             Haplotyping: the phase move also flips prefixes and sweeps the
+             heterozygous sites one at a time given the genealogy; from a
+             random start the switch errors fell from 19% to 4%.
 November 29  Migrate 6.1.118 Mittag-Leffler joint with skyline segments: the Newton
              steps of the inner integral were clipped per coordinate and could
              point downhill, and a multiplier at its bound (|log tau| = 8) had
