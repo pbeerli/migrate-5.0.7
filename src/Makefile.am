@@ -51,7 +51,7 @@ COMMON_LDADD = \
 
 # --- zlib selection (optional, you already have USE_SYSTEM_ZLIB) ---
 if USE_SYSTEM_ZLIB
-COMMON_CPPFLAGS += $(ZLIB_CFLAGS)
+COMMON_CPPFLAGS += $(ZLIB_CFLAGS) -DJC_ZLIB
 else
 # If you vendor zlib, add your bundled zlib include/lib here
 # COMMON_CPPFLAGS += -I../lib/zlib/include

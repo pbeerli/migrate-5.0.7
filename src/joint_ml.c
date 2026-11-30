@@ -647,6 +647,24 @@ jml_hg (jml_ctx *c, const double *y, long d)
                            fabs (g) > 1e-12 ? g : 1e-12);
 }
 
+/* Newton steps: at most 2 in any coordinate, the whole step scaled so that
+   it keeps its direction (clipping each coordinate on its own turned
+   ascent steps into descent steps; the line search then failed at the
+   start and the Laplace value or the Gauss-Hermite rule sat far from the
+   mode, 2026-11-28) */
+static void
+jml_step_cap (double *step, long d)
+{
+  double mx = 0.0;
+  long i;
+  for (i = 0; i < d; i++)
+    if (fabs (step[i]) > mx)
+      mx = fabs (step[i]);
+  if (mx > 2.0)
+    for (i = 0; i < d; i++)
+      step[i] *= 2.0 / mx;
+}
+
 /* Cholesky of a symmetric positive definite d x d matrix (row major), FALSE
    when it is not */
 static int
@@ -807,10 +825,9 @@ jml_inner_grow (jml_ctx *c)
           step[i] = s / L[i * d + i];
         }
       double sz = 0.0;
+      jml_step_cap (step, d);
       for (q = 0; q < d; q++)
         {
-          if (step[q] > 2.0) step[q] = 2.0;
-          if (step[q] < -2.0) step[q] = -2.0;
           sz += fabs (step[q]);
         }
       double lam = 1.0, hn = -HUGE_VAL, yn[3];
@@ -1008,10 +1025,14 @@ jml_hsky (jml_ctx *c, const double *y, long d)
         }
       else
         {   /* normal random walk on w, sd skya (normalized, as the kernel
-               of jc_sky_logR()), |w| <= SKYLINE_HISTMAX */
-          w = yy;
-          if (fabs (w) > SKYLINE_HISTMAX)
-            return -HUGE_VAL;
+               of jc_sky_logR()), |w| <= SKYLINE_HISTMAX. w is the logit
+               map of y onto (-SKYLINE_HISTMAX, SKYLINE_HISTMAX) with its
+               Jacobian: with w = y and the hard bound, deep genealogies put
+               the mode on the bound (gradient and Hessian infinite there),
+               and Laplace was off by up to 80 log units per genealogy
+               (2026-11-28) */
+          w = SKYLINE_HISTMAX * (2.0 * jml_sig (yy) - 1.0);
+          v += jml_logsig (yy) + jml_logsig (-yy) + log (2.0 * SKYLINE_HISTMAX);
           const double x = (w - prev) / I->skya;
           v += -0.5 * x * x - log (I->skya) - 0.5 * log (2.0 * PI);
           prev = w;
@@ -1184,10 +1205,9 @@ jml_inner_sky (jml_ctx *c)
       jml_sky_gradhess (c, y, d, h0, g, H);
       jml_sky_posdef (H, d, L);
       jml_cholsolve (L, d, g, step);
+      jml_step_cap (step, d);
       for (i = 0; i < d; i++)
         {
-          if (step[i] > 2.0) step[i] = 2.0;
-          if (step[i] < -2.0) step[i] = -2.0;
           sz += fabs (step[i]);
         }
       for (q = 0; q < 30; q++)
@@ -1404,11 +1424,7 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
           step[0] = -(dd * g[0] - b * g[1]) / det;
           step[1] = -(-b * g[0] + a * g[1]) / det;
         }
-      for (q = 0; q < d; q++)
-        {
-          if (step[q] > 2.0) step[q] = 2.0;
-          if (step[q] < -2.0) step[q] = -2.0;
-        }
+      jml_step_cap (step, d);
       double lam = 1.0, hn = -HUGE_VAL;
       for (q = 0; q < 30; q++)
         {
@@ -1759,10 +1775,9 @@ jml_skytest (const double *sp, long n, double mu, double inh, double tlo, double
         }
       jml_cholsolve_t (L, d, g, step);
       double sz = 0.0;
+      jml_step_cap (step, d);
       for (i = 0; i < d; i++)
         {
-          if (step[i] > 2.0) step[i] = 2.0;
-          if (step[i] < -2.0) step[i] = -2.0;
           sz += fabs (step[i]);
         }
       double lam = 1.0, hn = -HUGE_VAL, yn[JML_SKYMAX];
