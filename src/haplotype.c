@@ -34,6 +34,7 @@ Copyright 2010 Peter Beerli, Tallahassee FL
 #include "sighandler.h"
 #include "hash.h"
 #include "pretty.h"
+#include "sequence.h"
 #ifdef MPI
 #include "migrate_mpi.h"
 #endif
@@ -992,13 +993,142 @@ static void swap_het_subloci(individualDB_fmt *w, long first, long last, boolean
     }
 }
 
-/// update haplotypes: swaps one heterozygous sublocus between the two copies
-/// of an individual or, in half of the moves when it has more than two, all
-/// its heterozygous subloci from a random one onward (block flip). Single
-/// swaps had to pass through poorly fitting recombinant haplotypes, and
-/// individuals with many heterozygous subloci stayed in one phase. Both
-/// proposals are their own inverse and are chosen independently of the
-/// state, so the acceptance is the likelihood ratio.
+/// test switches (environment, read once): MIGRATE_HAP_NOSWEEP,
+/// MIGRATE_HAP_NOPREFIX turn the new moves off, MIGRATE_HAP_CHECK compares
+/// the sweep's likelihood with a full recomputation
+static int hap_env(int which)
+{
+  static int v[3] = {-1, -1, -1};
+  static const char *names[3] = {"MIGRATE_HAP_NOSWEEP", "MIGRATE_HAP_NOPREFIX", "MIGRATE_HAP_CHECK"};
+  if (v[which] < 0)
+    v[which] = getenv(names[which]) != NULL;
+  return v[which];
+}
+
+/// internal nodes (top nodelets) on the way from node p to the root, bottom up
+static long hap_collect_path(node *p, node **path, long n)
+{
+  node *q;
+  while (p != NULL)
+    {
+      switch (p->type)
+	{
+	case 't':
+	  p = p->back;
+	  break;
+	case 'm':
+	case 'd':
+	  q = showtop(p);
+	  p = q->back;
+	  break;
+	case 'i':
+	  q = showtop(p);
+	  path[n++] = q;
+	  p = q->back;
+	  break;
+	default:   /* 'r' */
+	  return n;
+	}
+    }
+  return n;
+}
+
+/// log likelihood of sublocus xs after recomputing it along path[0..n-1]
+static MYREAL hap_sublocus_like(world_fmt *world, long xs, node **path, long n)
+{
+  const long locus = world->locus;
+  const long sublocus = world->sublocistarts[locus] + xs;
+  mutationmodel_fmt *s = &world->mutationmodels[sublocus];
+  long i;
+  for (i = 0; i < n; i++)
+    (*nuview[xs]) (s, sublocus, xs, path[i], world, locus);
+  return treelike_seq(s, xs, world, locus);
+}
+
+/// phase sweep: one Metropolis flip per heterozygous sublocus of individual
+/// w, in order, genealogy fixed. Given the genealogy the subloci are
+/// independent, so each flip changes only its own sublocus, recomputed along
+/// the two tips' paths to the root (cost of the whole sweep about one path
+/// update of all subloci). Returns FALSE when the fast path does not apply
+/// (not sequence data, BEAGLE, UEP).
+static boolean sweep_haplotypes(world_fmt *world, individualDB_fmt *w)
+{
+#ifdef BEAGLE
+  (void) world; (void) w;
+  return FALSE;
+#else
+  const long locus = world->locus;
+  const long sublocistart = world->sublocistarts[locus];
+  long i, n;
+  static node **path = NULL;
+  static long pathsize = 0;
+#ifdef UEP
+  if (world->options->uep)
+    return FALSE;
+#endif
+  for (i = 0; i < w->numstates; i++)
+    if (w->difference[i] == 1 && world->mutationmodels[sublocistart + i].datatype != 's')
+      return FALSE;
+  if (pathsize < 2 * world->sumtips + 2)
+    {
+      pathsize = 2 * world->sumtips + 2;
+      path = (node **) myrealloc(path, (size_t) pathsize * sizeof(node *));
+    }
+  n = hap_collect_path(w->nodep[0], path, 0);
+  n = hap_collect_path(w->nodep[1], path, n);   /* shared part redone after both tips */
+  const MYREAL heat = world->options->heating ? world->heat : 1.0;
+  for (i = 0; i < w->numstates; i++)
+    {
+      if (w->difference[i] != 1)  // homozygous or phase as given
+	continue;
+      const MYREAL oldlike = treelike_seq(&world->mutationmodels[sublocistart + i], i, world, locus);
+      xarray_fmt one = w->nodep[0]->x[i];
+      w->nodep[0]->x[i] = w->nodep[1]->x[i];
+      w->nodep[1]->x[i] = one;
+      const MYREAL newlike = hap_sublocus_like(world, i, path, n);
+      if (world->options->prioralone || oldlike < newlike
+	  || LOG(RANDUM()) < (newlike - oldlike) * heat)
+	{
+	  int tmp = w->states1[i];
+	  w->states1[i] = w->states1[i + w->numstates];
+	  w->states1[i + w->numstates] = tmp;
+	}
+      else
+	{
+	  one = w->nodep[0]->x[i];
+	  w->nodep[0]->x[i] = w->nodep[1]->x[i];
+	  w->nodep[1]->x[i] = one;
+	  (void) hap_sublocus_like(world, i, path, n);
+	}
+    }
+  /* total from the root (only its top node is recomputed): no drift */
+  world->likelihood[world->G] = treelikelihood(world);
+  if (hap_env(2))
+    {
+      const MYREAL fast = world->likelihood[world->G];
+      set_tree_down_dirty (w->nodep[0]);
+      set_tree_down_dirty (w->nodep[1]);
+      smooth (world->root->next, crawlback (world->root->next), world, locus);
+      const MYREAL full = treelikelihood(world);
+      static long checked = 0;
+      if (fabs(full - fast) > 1e-6 * (1.0 + fabs(full)))
+	fprintf(stderr, "MIGRATE_HAP_CHECK: sweep %.10f full %.10f\n", fast, full);
+      if (++checked % 1000 == 0)
+	fprintf(stderr, "MIGRATE_HAP_CHECK: %ld sweeps checked\n", checked);
+    }
+  return TRUE;
+#endif
+}
+
+/// update haplotypes. Half of the moves sweep all heterozygous subloci of
+/// one individual (sweep_haplotypes). The others swap one heterozygous
+/// sublocus between the two copies or, in half of them when it has more than
+/// two, a block of them: from a random one onward, or up to it (the same
+/// pair of haplotypes with the copies on the other tips). Single swaps had to
+/// pass through poorly fitting recombinant haplotypes, and individuals with
+/// many heterozygous subloci stayed in one phase. All proposals are their own
+/// inverse and are chosen independently of the state, so the acceptance is
+/// the likelihood ratio.
 long swap_haplotypes(world_fmt *world)
 {
   long locus = world->locus;
@@ -1016,10 +1146,26 @@ long swap_haplotypes(world_fmt *world)
 #ifdef DEBUG
   debug_states(winner);
 #endif
+  if (!hap_env(0) && RANDUM() < 0.5
+      && sweep_haplotypes(world, winner))
+    {
+      if(world->data->haplotyping_report)
+	add_phase_counter(winner);
+      return -1L;
+    }
   if (nhet > 2 && RANDUM() < 0.5)
     {
-      first = RANDINT(1, nhet-1);
-      last = nhet-1;
+      const long k = RANDINT(1, nhet-1);
+      if (hap_env(1) || RANDUM() < 0.5)
+	{
+	  first = k;
+	  last = nhet-1;
+	}
+      else
+	{
+	  first = 0;
+	  last = k-1;
+	}
     }
   else
     {

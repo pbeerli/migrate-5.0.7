@@ -27,6 +27,7 @@
 #include "tools.h"
 #include "sighandler.h"
 #include "joint_ml.h"
+#include "mlf_hastings.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -369,10 +370,11 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
           const long kind = JML_PKIND (sp[JML_SPW * i]);
           const double k = (double) JML_PK (sp[JML_SPW * i]);
           const double dt = exp (sp[JML_SPW * i + 1]), a0 = sp[JML_SPW * i + 2];
-          const double u = (k > 1.0 ? k * (k - 1.0) * cpair * exp (g * a0) * expm1 (g * dt) / g : 0.0) + k * mrate * dt;
+          /* log u in log space: exp(g a0) overflows for g a0 > 709 */
+          const double lu = mlh_logu_exp (k > 1.0 ? k * (k - 1.0) * cpair : 0.0, k * mrate, g, a0, dt);
           if (kind >= 2 && lrate[kind] == -HUGE_VAL)
             return -HUGE_VAL;
-          if (!(u > 0.0))
+          if (lu == -HUGE_VAL)
             {
               if (kind > 0)
                 return -HUGE_VAL;
@@ -380,11 +382,11 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
             }
           const double lr = kind > 0 ? lrate[kind] + (kind == 1 ? g * (a0 + dt) : 0.0) : 0.0;
           if (A->one)
-            v += lr - u;
+            v += lr - (lu > log (HUGE) ? HUGE : exp (lu));
           else if (kind == 0)
-            v += jml_logS (A, log (u));
+            v += jml_logS (A, lu);
           else
-            v += jml_logf (A, log (u)) + lr;
+            v += jml_logf (A, lu) + lr;
         }
       return v;
     }

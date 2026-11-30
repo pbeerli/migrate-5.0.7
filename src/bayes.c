@@ -2867,6 +2867,49 @@ static void traverse_adjust_above(node *theNode, MYREAL c, MYREAL t0)
 
 static void recalc_timelist_above (world_fmt * world, MYREAL new_old_ratio, MYREAL t0);
 
+/* node times of the interior nodes, so that a rejected scaler move restores
+   them exactly (scaling back by 1/c is exact only up to rounding) */
+typedef struct
+{
+  node **p;
+  MYREAL *t;
+  long n, alloc;
+} scaler_times;
+
+static void scaler_save_times(node *theNode, scaler_times *S)
+{
+  node *right;
+  if (theNode == NULL || theNode->type == 't')
+    return;
+  right = theNode->next;
+  while (!right->top)
+    {
+      scaler_save_times(right->back, S);
+      right = right->next;
+    }
+  if (S->n >= S->alloc)
+    {
+      S->alloc = 2 * S->alloc + 64;
+      S->p = (node **) myrealloc(S->p, sizeof(node *) * (size_t) S->alloc);
+      S->t = (MYREAL *) myrealloc(S->t, sizeof(MYREAL) * (size_t) S->alloc);
+    }
+  S->p[S->n] = theNode;
+  S->t[S->n] = theNode->tyme;
+  S->n++;
+}
+
+static void scaler_restore_times(world_fmt *world, const scaler_times *S)
+{
+  long i;
+  for (i = 0; i < S->n; i++)
+    adjust_time_all(S->p[i], S->t[i]);
+  first_smooth(world, world->locus);
+  set_v(world->root->next->back);
+  first_smooth(world, world->locus);
+  construct_tymelist(world, &world->treetimes[0]);
+  world->likelihood[world->G] = treelikelihood(world);
+}
+
 //
 // changes branchlength of all branches and the likelihood needs to be calculated completely
 void
@@ -2992,6 +3035,7 @@ long scaler_update(world_fmt *world)
   boolean constrained;
   boolean explicit_pg;
   boolean success;
+  static scaler_times saved = {NULL, NULL, 0, 0};
 
   // ---- guards ----
   // Mittag-Leffler and skyline=PARAM need the per-population density.
@@ -3049,6 +3093,8 @@ long scaler_update(world_fmt *world)
     {
       long nev = mlh_count_events_above(world, t0);
       MYREAL oldpg = probg_treetimes(world);
+      saved.n = 0;
+      scaler_save_times(world->root->next->back, &saved);
       MYREAL logj = 0.0;
       long to, from;
       // free Theta and M; with use-M=NO param0 holds xNm = Theta*M, which
@@ -3127,9 +3173,10 @@ long scaler_update(world_fmt *world)
         }
       precalc_world(world);
       recalc_timelist_above(world, c, t0);
-      if (nev != mlh_count_events_above(world, t0))
-        error("scaler_update(): the number of events changed while rescaling");
       newlogprior = calculate_prior(world);
+      if (nev != mlh_count_events_above(world, t0))
+        success = FALSE;   /* an event left (t0, inf) in rounding: density 0 */
+      else
       {
         MYREAL dlogpg = probg_treetimes(world) - oldpg;
 #ifdef MIGRATE_MLH_VERIFY
@@ -3152,8 +3199,8 @@ long scaler_update(world_fmt *world)
             oldval = oldlike;
           }
         hastings = logj + nev * logc + dlogpg + (newlogprior - oldlogprior);
+        success = bayes_accept(newval, oldval, world->heat, hastings);
       }
-      success = bayes_accept(newval, oldval, world->heat, hastings);
     }
   else
     {
@@ -3216,7 +3263,10 @@ long scaler_update(world_fmt *world)
       sp->sigma = world->param0[sp->paramindex_sigma];
     }
   precalc_world(world);
-  recalc_timelist_above(world, 1.0 / c, t0); // scale times back by 1/c
+  if (explicit_pg)
+    scaler_restore_times(world, &saved);     // the exact previous times
+  else
+    recalc_timelist_above(world, 1.0 / c, t0); // scale times back by 1/c
   world->likelihood[world->G] = oldlike;     // restore the exact previous value
   world->logprior             = oldlogprior;
   world->bayes->oldval        = probg_treetimes(world);
