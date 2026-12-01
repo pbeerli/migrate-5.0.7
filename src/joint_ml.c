@@ -311,6 +311,17 @@ jml_spl (const double *c, double lu)
 
 static const double jml_luhi = JML_LU0 + JML_LUH * (JML_NLU - 1);
 
+/* test only: MIGRATE_JML_EXACT=1 evaluates S and f by direct integration
+   instead of the table (slow; for density checks, MIGRATE_JC_MLCHECK) */
+static int
+jml_exact (void)
+{
+  static int on = -1;
+  if (on < 0)
+    on = getenv ("MIGRATE_JML_EXACT") != NULL && atol (getenv ("MIGRATE_JML_EXACT")) == 1;
+  return on;
+}
+
 inline double
 jml_logS (const jml_alpha *A, double lu)
 {
@@ -321,6 +332,8 @@ jml_logS (const jml_alpha *A, double lu)
     return log1p (-exp (a * lu - lgamma (1.0 + a)));
   if (lu > jml_luhi)  /* u -> inf: S ~ u^-a / Gamma(1 - a) */
     return A->S[JML_NLU - 1] - a * (lu - jml_luhi);
+  if (jml_exact ())
+    return jml_direct (lu, 1.0 - a, 0);
   return jml_spl (A->cS, lu);
 }
 
@@ -334,6 +347,8 @@ jml_logf (const jml_alpha *A, double lu)
     return (a - 1.0) * lu - lgamma (a);
   if (lu > jml_luhi)  /* f ~ a u^(-a-1) / Gamma(1 - a) */
     return A->F[JML_NLU - 1] - (a + 1.0) * (lu - jml_luhi);
+  if (jml_exact ())
+    return jml_direct (lu, 1.0 - a, 1);
   return jml_spl (A->cF, lu);
 }
 
@@ -347,7 +362,7 @@ jml_logf (const jml_alpha *A, double lu)
 double
 jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
               double theta, const double *M, const jml_alpha *A, int scale, double lc,
-              double g)
+              double g, double dg)
 {
   double mtot = 0.0, v = 0.0, lrate[3 + 2];
   long i, j, lastk = -1;
@@ -363,15 +378,26 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
   const double mrate = mtot / mu;
   const double a = A->alpha, ia = 1.0 / a;
   lrate[1] = log (2.0 * cpair);
-  if (g != 0.0)
-    {   /* growth (INVARIANT scale): u from the spell's start a0 and length */
+  if (g != 0.0 || dg < HUGE_VAL)
+    {   /* growth or a gate (INVARIANT scale): u from the spell's start a0
+           and length; with a gate dg (6.1.120) the migration part of the
+           clock runs only below dg (no restart there), and a migration
+           above it has density 0 */
       for (i = 0; i < n; i++)
         {
           const long kind = JML_PKIND (sp[JML_SPW * i]);
           const double k = (double) JML_PK (sp[JML_SPW * i]);
           const double dt = exp (sp[JML_SPW * i + 1]), a0 = sp[JML_SPW * i + 2];
+          double bm = k * mrate;
+          if (dg < HUGE_VAL)
+            {
+              const double ov = (a0 + dt < dg ? a0 + dt : dg) - a0;
+              bm = ov > 0.0 ? bm * ov / dt : 0.0;
+              if (kind >= 2 && a0 + dt > dg * (1.0 + 1e-12))   /* the stored event may round above it */
+                return -HUGE_VAL;
+            }
           /* log u in log space: exp(g a0) overflows for g a0 > 709 */
-          const double lu = mlh_logu_exp (k > 1.0 ? k * (k - 1.0) * cpair : 0.0, k * mrate, g, a0, dt);
+          const double lu = mlh_logu_exp (k > 1.0 ? k * (k - 1.0) * cpair : 0.0, bm, g, a0, dt);
           if (kind >= 2 && lrate[kind] == -HUGE_VAL)
             return -HUGE_VAL;
           if (lu == -HUGE_VAL)
@@ -581,7 +607,8 @@ jml_h (jml_ctx *c, const double *y)
     }
   if (v == -HUGE_VAL)
     return v;
-  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc, I->gfix);
+  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc, I->gfix,
+                           I->gated ? I->dgate : HUGE_VAL);
 }
 
 /* test switches: MIGRATE_JML_LAPCHECK=1 records, per dimension, the
@@ -646,7 +673,7 @@ jml_hg (jml_ctx *c, const double *y, long d)
     return -HUGE_VAL;
   /* g = 0 exactly: the plain density (the growth form divides by g) */
   return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
-                           fabs (g) > 1e-12 ? g : 1e-12);
+                           fabs (g) > 1e-12 ? g : 1e-12, I->gated ? I->dgate : HUGE_VAL);
 }
 
 /* Newton steps: at most 2 in any coordinate, the whole step scaled so that
@@ -771,6 +798,10 @@ jml_inner_grow (jml_ctx *c)
         }
       ghinit = 1;
     }
+  /* a warm start where the integrand is 0 or not a number (a gate moved
+     past an event, 6.1.120): search again; NaN once stuck for good */
+  if (I->started && !(jml_hg (c, I->y, d) > -HUGE_VAL))
+    I->started = 0;
   if (!I->started)
     {   /* coarse search: Theta and M as without growth, g at the middle,
            then g alone */
@@ -930,7 +961,7 @@ jml_inner_grow (jml_ctx *c)
 double
 jml_pop_logp_sky (const double *sp, long n, long numpop, double mu, double inh,
                   double theta, const double *M, const jml_alpha *A, int scale, double lc,
-                  long ns, const double *segt, const double *tau)
+                  long ns, const double *segt, const double *tau, double g)
 {
   double mtot = 0.0, v = 0.0, lrate[3 + 2];
   long i, j, s;
@@ -943,6 +974,50 @@ jml_pop_logp_sky (const double *sp, long n, long numpop, double mu, double inh,
     }
   const double cpair = 1.0 / (mu * inh * theta), mrate = mtot / mu;
   const double a = A->alpha, ia = 1.0 / a, lcs = (a - 1.0) * lc;
+  if (g != 0.0)
+    {   /* growth (INVARIANT scale, 6.1.120): in segment s the pair rate is
+           k(k-1) cpair / tau_s exp(g (t - segt[s])), growth restarting at
+           every segment start as in the per-locus density (mlh_gstart());
+           u = int lambda dt summed over the segments in log space */
+      for (i = 0; i < n; i++)
+        {
+          const long kind = JML_PKIND (sp[JML_SPW * i]);
+          const double k = (double) JML_PK (sp[JML_SPW * i]);
+          const double a0 = sp[JML_SPW * i + 2], b = a0 + exp (sp[JML_SPW * i + 1]);
+          double lu = -HUGE_VAL;
+          long sb = 0;
+          if (kind >= 2 && lrate[kind] == -HUGE_VAL)
+            return -HUGE_VAL;
+          for (s = 0; s < ns; s++)
+            {
+              const double lo = a0 > segt[s] ? a0 : segt[s], hi = b < segt[s + 1] ? b : segt[s + 1];
+              if (b > segt[s])
+                sb = s;
+              if (!(hi > lo))
+                continue;
+              const double t0 = s > 0 ? segt[s] : 0.0;   /* segt[0] = -inf: growth from time 0 */
+              const double us = mlh_logu_exp (k > 1.0 ? k * (k - 1.0) * cpair / tau[s] : 0.0, k * mrate, g,
+                                              lo - t0, hi - lo);
+              if (us > -HUGE_VAL)
+                lu = lu > us ? lu + log1p (exp (us - lu)) : us + (lu > -HUGE_VAL ? log1p (exp (lu - us)) : 0.0);
+            }
+          if (lu == -HUGE_VAL)
+            {
+              if (kind > 0)
+                return -HUGE_VAL;
+              continue;
+            }
+          const double lr = kind == 1 ? log (2.0 * cpair / tau[sb]) + g * (b - (sb > 0 ? segt[sb] : 0.0))
+            : (kind >= 2 ? lrate[kind] : 0.0);
+          if (A->one)
+            v += lr - (lu > log (HUGE) ? HUGE : exp (lu));
+          else if (kind == 0)
+            v += jml_logS (A, lu);
+          else
+            v += jml_logf (A, lu) + lr;
+        }
+      return v;
+    }
   for (i = 0; i < n; i++)
     {
       const long kind = JML_PKIND (sp[JML_SPW * i]);
@@ -1041,11 +1116,17 @@ jml_hsky (jml_ctx *c, const double *y, long d)
         }
       tau[s] = exp (w);
     }
-  (void) d;
+  double g = I->gfix;
+  if (I->grow)
+    {   /* growth rate: the last coordinate, logit onto [glo, ghi] */
+      const double yg = y[d - 1];
+      g = I->glo + (I->ghi - I->glo) * jml_sig (yg);
+      v += jml_logsig (yg) + jml_logsig (-yg) + log (I->ghi - I->glo) + I->glogprior (I->gctx, g);
+    }
   if (v == -HUGE_VAL || !isfinite (v))
     return -HUGE_VAL;
   return v + jml_pop_logp_sky (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
-                               I->nseg, I->segt, tau);
+                               I->nseg, I->segt, tau, (I->grow || g != 0.0) ? (fabs (g) > 1e-12 ? g : 1e-12) : 0.0);
 }
 
 /* Cholesky of a symmetric positive definite d x d matrix, FALSE if not */
@@ -1155,7 +1236,7 @@ static double
 jml_inner_sky (jml_ctx *c)
 {
   jml_inner *I = c->I;
-  const long d = 1 + (I->r > 0 ? 1 : 0) + (I->nseg - 1);
+  const long d = 1 + (I->r > 0 ? 1 : 0) + (I->nseg - 1) + (I->grow ? 1 : 0);
   double y[JML_DMAX], g[JML_DMAX], H[JML_DMAX * JML_DMAX], L[JML_DMAX * JML_DMAX];
   double C[JML_DMAX * JML_DMAX], LC[JML_DMAX * JML_DMAX];
   long i, j, it, q;
@@ -1164,13 +1245,17 @@ jml_inner_sky (jml_ctx *c)
     ghmaxd = getenv ("MIGRATE_JML_GHMAXD") != NULL ? atol (getenv ("MIGRATE_JML_GHMAXD")) : JML_GHMAXD;
   if (d > JML_DMAX)
     return -HUGE_VAL;
+  /* a warm start where the integrand is 0 or not a number (a gate moved
+     past an event, 6.1.120): search again; NaN once stuck for good */
+  if (I->started && !(jml_hsky (c, I->y, d) > -HUGE_VAL))
+    I->started = 0;
   if (!I->started)
     {   /* coarse search over Theta (and M_tot) with every multiplier at 1 */
       double best = -HUGE_VAL, z[JML_DMAX];
       for (q = 0; q < d; q++)
         z[q] = 0.0;
       if (I->skytype == SKYPRIOR_LOGUNIFORM)
-        for (q = 1 + (I->r > 0 ? 1 : 0); q < d; q++)
+        for (q = 1 + (I->r > 0 ? 1 : 0); q < d - (I->grow ? 1 : 0); q++)
           {   /* the logit of w = 0 */
             const double la = log (I->skya) > -SKYLINE_HISTMAX ? log (I->skya) : -SKYLINE_HISTMAX;
             const double lb = log (I->skyb) < SKYLINE_HISTMAX ? log (I->skyb) : SKYLINE_HISTMAX;
@@ -1191,6 +1276,20 @@ jml_inner_sky (jml_ctx *c)
                 memcpy (I->y, z, sizeof (double) * (size_t) d);
               }
           }
+      if (I->grow)
+        {   /* then the growth rate alone */
+          memcpy (z, I->y, sizeof (double) * (size_t) d);
+          for (i = 0; i < 25; i++)
+            {
+              z[d - 1] = -12.0 + (double) i;
+              const double v = jml_hsky (c, z, d);
+              if (v > best)
+                {
+                  best = v;
+                  I->y[d - 1] = z[d - 1];
+                }
+            }
+        }
       I->started = 1;
     }
   memcpy (y, I->y, sizeof (double) * (size_t) d);
@@ -1362,6 +1461,10 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
     }
   /* mode: Newton in y with central differences, from the warm start (or a
      coarse search the first time) */
+  /* a warm start where the integrand is 0 or not a number (a gate moved
+     past an event, 6.1.120): search again; NaN once stuck for good */
+  if (I->started && !(jml_h (&c, I->y) > -HUGE_VAL))
+    I->started = 0;
   if (!I->started)
     {
       double best = -HUGE_VAL;

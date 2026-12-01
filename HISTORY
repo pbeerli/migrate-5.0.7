@@ -12,6 +12,9 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 1   Migrate 6.1.121 Mittag-Leffler alpha in the joint combination with
+             shared growth rates, sharp splits and gated migration (ported from
+             7.0.144). Patch backups (src/*.orig) no longer tracked.
 December 1   Migrate 6.1.120 joint-priors= sets the priors of the joint
              combination apart from the per-locus ones, as in 7.0. The
              per-locus sampler accepts gated migration (out of a daughter only

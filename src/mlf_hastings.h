@@ -17,6 +17,7 @@ extern void mlh_rate_growth(world_fmt *world, double *lam0, double *g, double al
 extern double mlh_gstart(world_fmt *world, long pop, long seg);
 extern long mlh_count_events(world_fmt *world);
 extern long mlh_spells(world_fmt *world, double **buf, long *alloc);
+extern long mlh_events(world_fmt *world, double **buf, long *alloc, long at);
 extern double mlh_spells_logp(world_fmt *world, const double *sp, long n);
 extern long mlh_count_events_above(world_fmt *world, double t0);
 extern double mlh_log_correction(world_fmt *world, proposal_fmt *proposal,
