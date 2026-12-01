@@ -715,7 +715,7 @@ static double mlh_lu_spell(world_fmt *world, long pop, long kp, double a, double
       double y = (s == last) ? b : world->times[s + 1];
       double A = (kp > 1) ? kp * (kp - 1) * mlh_pairrate_s(world, pop, s) / 2.0 : 0.0;
       const double t0 = (g != 0.0) ? mlh_gstart(world, pop, s) : 0.0;
-      if (gated)   /* alpha = 1: u is additive, the migration part per route */
+      if (gated)   /* alpha = 1 or INVARIANT: u is additive, the migration part per route */
         {
           u = mlh_lse(mlh_lse(u, mlh_lu_scaled(world, A, 0.0, g, alpha, x - t0, y - t0)),
                       (kp > 0) ? mlh_log(kp * mlh_migexp_s(world, pop, s, x, y)) : -HUGE_VAL);
@@ -787,7 +787,7 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
   const long numpop = L->numpop;
   long i, pop, x;
   double logp = 0.0;
-  if (world->timeelements > 2)
+  if (world->timeelements > 2 || mlh_gated(world))   /* the general form covers the gates */
     return mlh_logp_perpop_sky(world, L, a);
   for (i = 0; i < L->n; i++)
     {
@@ -1259,6 +1259,36 @@ static double mlh_clocks_s(world_fmt *world, long pop, long kcoal, long which,
           logq += log(mlh_migrate_s(world, which, pop, seg));
         }
       return logq - mlh_migexp_s(world, pop, seg, t0, t0 + dt);
+    }
+  if (mlh_gated(world))
+    {   /* alpha < 1: every route has its own clock; one whose draw falls
+           beyond its gate has no event (time_to_migration()), so it
+           survives at most up to the gate */
+      const double mu = world->options->mu_rates[world->locus];
+      long i;
+      for (i = world->mstart[pop]; i < world->mend[pop]; i++)
+        {
+          long from, to;
+          double end, lm;
+          if (world->options->custm2[i] == '0')
+            continue;
+          m2mm(i, world->numpop, &from, &to);
+          lm = mlh_rate(world, world->data->geo[i] * migration_M(world, i, pop)
+                        * world->timek[seg * world->numpop2 + i] / mu, alpha);
+          if (from == which)
+            {
+              if (t0 + dt > mlh_route_gate(world, i))
+                return (double) -HUGE;
+              logq += mlh_logf(lm, alpha, dt);
+              continue;
+            }
+          end = mlh_route_gate(world, i) - t0;
+          if (end > dt)
+            end = dt;
+          if (end > 0.0)
+            logq += mlh_logS(lm, alpha, end);
+        }
+      return logq;
     }
   if (which >= 0)
     {

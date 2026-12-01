@@ -2208,10 +2208,13 @@ run_replicate (long locus,
     if (EARTH->has_speciation)
       {
         const long nw = options->heating ? options->heated_chains : 1;
-        /* skyline=PARAM handles it (mlf_hastings.c, alpha = 1); the
-           Mittag-Leffler clocks do not separate the routes */
-        if (species_mig_gated_model (EARTH) && EARTH->has_mlalpha)
-          error ("Migration out of a daughter population (forward in time) is limited to the time after its split; this is not available with Mittag-Leffler alpha yet\n");
+        /* gated migration with Mittag-Leffler alpha (6.1.120): the gate
+           closes a route inside a running clock (no restart at D), which
+           keeps the clock additive only on the INVARIANT time scale
+           (mlf_hastings.c, mlh_lu_spell()) */
+        if (species_mig_gated_model (EARTH) && EARTH->has_mlalpha
+            && EARTH->options->mlscale != ML_SCALE_INVARIANT)
+          error ("Migration out of a daughter population (forward in time) is limited to the time after its split; with Mittag-Leffler alpha this needs mittag-leffler-scale=INVARIANT\n");
         long w;
         species_order_check (EARTH);
         for (w = 0; w < nw; w++)

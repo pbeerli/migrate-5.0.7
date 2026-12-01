@@ -1779,6 +1779,76 @@ note_default_priors (const long *defcount, const long *kindcount, const prior_fm
     }
 }
 
+/* joint-priors= (target priors of the joint multi-locus combination): the
+   per-locus chains sample under bayes-priors=, the joint combination
+   reweights to these; per parameter (the order of check_bayes_priors()),
+   kind < 0 = none (the joint uses the parameter's bayes-priors= prior) */
+static prior_fmt *jt_prior = NULL;
+static long jt_num = 0;
+static long *jt_used = NULL;
+
+static long
+find_prior_jt (long w, long from, long to, long priortype, option_fmt *options, prior_fmt *result)
+{
+  const long r = find_prior (from, to, priortype, options, result);
+  if (options->joint_priors_num > 0)
+    {
+      prior_fmt *keep = options->bayes_priors;
+      const long keepnum = options->bayes_priors_num;
+      long idx;
+      if (jt_used == NULL)
+        jt_used = (long *) mycalloc ((size_t) options->joint_priors_num, sizeof (long));
+      if (w >= jt_num)
+        {
+          jt_prior = (prior_fmt *) myrealloc (jt_prior, (size_t) (w + 1) * sizeof (prior_fmt));
+          for (; jt_num <= w; jt_num++)
+            {
+              memset (&jt_prior[jt_num], 0, sizeof (prior_fmt));
+              jt_prior[jt_num].kind = -1;
+            }
+        }
+      options->bayes_priors = options->joint_priors;
+      options->bayes_priors_num = options->joint_priors_num;
+      idx = prior_match (from, to, priortype, options);
+      if (idx >= 0)
+        {
+          copy_prior (&jt_prior[w], &options->joint_priors[idx]);
+          jt_used[idx] = 1;
+        }
+      options->bayes_priors = keep;
+      options->bayes_priors_num = keepnum;
+    }
+  return r;
+}
+
+/// the joint-priors= target prior of parameter p, NULL when it has none
+const prior_fmt *
+joint_target_prior (long p)
+{
+  if (jt_prior == NULL || p < 0 || p >= jt_num || jt_prior[p].kind < 0)
+    return NULL;
+  return &jt_prior[p];
+}
+
+/* joint-priors= lines that match no parameter, or a prior kind the joint
+   combination cannot evaluate: stop before the run */
+static void
+joint_priors_check (option_fmt *options)
+{
+  long i;
+  for (i = 0; i < options->joint_priors_num; i++)
+    {
+      const prior_fmt *q = &options->joint_priors[i];
+      if (jt_used == NULL || !jt_used[i])
+        usererror ("joint-priors= %s ... matches no parameter of this model\n", q->ptypename);
+      if (q->kind != UNIFORMPRIOR && q->kind != EXPPRIOR && q->kind != GAMMAPRIOR
+          && q->kind != NORMALPRIOR && q->kind != LOGUNIFORMPRIOR)
+        usererror ("joint-priors= %s: only UNIFORMPRIOR, EXPPRIOR, GAMMAPRIOR, NORMALPRIOR and\n"
+                   "LOGUNIFORMPRIOR are possible\n", q->ptypename);
+    }
+}
+
+
 /// checks the settings of the number of long an short chain for bayes options and resets useless settings
 void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
 {
@@ -1822,14 +1892,14 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
   for (i=0; i<numpop;i++)
     {
       looked[THETAPRIOR] = TRUE;
-      PRIOR_USE (find_prior(i, i, THETAPRIOR, options, &plist[w]));
+      PRIOR_USE (find_prior_jt(w, i, i, THETAPRIOR, options, &plist[w]));
       plist[w++].bins = options->bayes_posterior_bins[THETAPRIOR];
     }
   for (z=numpop; z<numpop2;z++)
     {
       m2mm(z,numpop,&from,&to);
       looked[MIGPRIOR] = TRUE;
-      PRIOR_USE (find_prior(from, to, MIGPRIOR, options, &plist[w]));
+      PRIOR_USE (find_prior_jt(w, from, to, MIGPRIOR, options, &plist[w]));
       plist[w++].bins = options->bayes_posterior_bins[MIGPRIOR];
     }
   if(has_mu)
@@ -1838,7 +1908,7 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
          the rate-modifier (RATE) prior slot, whose .bins is already
          set from bayes_posterior_bins[RATEPRIOR] two lines below. */
       looked[RATEPRIOR] = TRUE;
-      PRIOR_USE (find_prior(numpop2, numpop2, RATEPRIOR, options, &plist[w]));
+      PRIOR_USE (find_prior_jt(w, numpop2, numpop2, RATEPRIOR, options, &plist[w]));
       plist[w++].bins = options->bayes_posterior_bins[RATEPRIOR];
     }
   z = numpop2 + has_mu;
@@ -1853,10 +1923,10 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
 	    {
 	      m2mm(i,numpop,&from,&to);
 	      looked[SPECIESTIMEPRIOR] = looked[SPECIESSTDPRIOR] = TRUE;
-	      PRIOR_USE (split_default_prior (find_prior(from, to, SPECIESTIMEPRIOR, options, &plist[w]),
+	      PRIOR_USE (split_default_prior (find_prior_jt(w, from, to, SPECIESTIMEPRIOR, options, &plist[w]),
 					      &plist[w], &plist[thetamax], options));
 	      plist[w++].bins = options->bayes_posterior_bins[SPECIESTIMEPRIOR];
-	      PRIOR_USE (split_default_prior (find_prior(from, to, SPECIESSTDPRIOR, options, &plist[w]),
+	      PRIOR_USE (split_default_prior (find_prior_jt(w, from, to, SPECIESSTDPRIOR, options, &plist[w]),
 					      &plist[w], &plist[thetamax], options));
 	      plist[w++].bins = options->bayes_posterior_bins[SPECIESSTDPRIOR];
 	    }
@@ -1868,7 +1938,7 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
 	{
 	  //printf("@w %li %li\n",i, w);
 	  looked[GROWTHPRIOR] = TRUE;
-	  PRIOR_USE (find_prior(i, i, GROWTHPRIOR, options, &plist[w]));
+	  PRIOR_USE (find_prior_jt(w, i, i, GROWTHPRIOR, options, &plist[w]));
 	  plist[w++].bins = options->bayes_posterior_bins[GROWTHPRIOR];
 	  if (w >= plist_numalloc)
 	    {
@@ -1883,7 +1953,7 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
 	{
 	  //printf("@w %li %li\n",i, w);
 	  looked[MLFPRIOR] = TRUE;
-	  PRIOR_USE (find_prior(i, i, MLFPRIOR, options, &plist[w]));
+	  PRIOR_USE (find_prior_jt(w, i, i, MLFPRIOR, options, &plist[w]));
 	  plist[w++].bins = options->bayes_posterior_bins[MLFPRIOR];
 	  if (w >= plist_numalloc)
 	    {
@@ -1895,6 +1965,8 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
     }
 #undef PRIOR_USE
   prior_check_used (options, used, looked);
+  if (options->joint_priors_num > 0)
+    joint_priors_check (options);
   note_default_priors (defcount, kindcount, defprior);
   if (options->splitstd_zero && options->has_speciation)
     {   /* splitstd=0: sharp splits. S keeps a tiny uniform range (the sampler

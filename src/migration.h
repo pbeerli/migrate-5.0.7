@@ -992,6 +992,8 @@ typedef struct _option
   //int bayesprior[4];
   int bayespretty;
   long bayes_priors_num;
+  long joint_priors_num;   // joint-priors= lines: target priors of the joint combination
+  prior_fmt *joint_priors; // (the per-locus chains sample under bayes-priors=)
   prior_fmt *bayes_priors; 
   boolean automatic_bins;
   long bayes_posterior_bins[PRIOR_SIZE];

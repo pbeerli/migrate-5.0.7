@@ -107,7 +107,7 @@ extern char * generator;
   "bayes-hyperpriors",\
   "inheritance-scalars", "mittag-leffler-alpha",\
   "print-all-variable-sites" /*36*/, "phased-infile" /*37*/}
-#define NUMNUMBER 81
+#define NUMNUMBER 82
 #define NUMBERTOKENS {"ttratio","rate",\
  "split","splitstd","long-chains",\
  "long-steps", "long-inc", "theta", \
@@ -122,7 +122,7 @@ extern char * generator;
  "bayes-updatefreq", "bayesfile","bayes-prior", "usertree", "bayes-posteriorbins",\
  "mig-histogram", "bayes-posteriormaxtype", "pdf-outfile",\
  "bayes-allfileinterval", "bayes-priors","skyline","rates-gamma", "bayes-proposals", \
-      "generation-per-year", "mutationrate-per-year","inheritance-scalars", "micro-submodel","random-subset", "population-relabel", "sequence-submodel", "updatefreq", "analyze-loci","divergence-distrib","scaler-delta","window-delta","window-size","skyline-model","skyline-times","mutationrate-per-generation","joint-ess","joint-block","mittag-leffler-scale","joint-samples","divergence-order","snp-invariants","splitstd-cv"};
+      "generation-per-year", "mutationrate-per-year","inheritance-scalars", "micro-submodel","random-subset", "population-relabel", "sequence-submodel", "updatefreq", "analyze-loci","divergence-distrib","scaler-delta","window-delta","window-size","skyline-model","skyline-times","mutationrate-per-generation","joint-ess","joint-block","mittag-leffler-scale","joint-samples","divergence-order","snp-invariants","splitstd-cv","joint-priors"};
 
 // myID is a definition for the executing node (master or worker)
 extern int myID;
@@ -3950,6 +3950,17 @@ void print_parm_prior(long *bufsize, char **buffer, long *allocbufsize, option_f
 	print_parm_mutable(bufsize, buffer, allocbufsize, "bayes-priors= %s %li %li %s: %s",
 			   ptr->ptypename, ptr->from+1, ptr->to+1, getpriortype(ptr->kind), mytext);
     }
+  for (counter = 0; counter < options->joint_priors_num; counter++)
+    {
+      prior_fmt *ptr = &options->joint_priors[counter];
+      set_parm_prior_values(ptr, mytext);
+      if (ptr->from == -1 && ptr->to == -1)
+	print_parm_mutable(bufsize, buffer, allocbufsize, "joint-priors= %s * * %s: %s",
+			   ptr->ptypename, getpriortype(ptr->kind), mytext);
+      else
+	print_parm_mutable(bufsize, buffer, allocbufsize, "joint-priors= %s %li %li %s: %s",
+			   ptr->ptypename, ptr->from+1, ptr->to+1, getpriortype(ptr->kind), mytext);
+    }
   print_parm_comment(bufsize, buffer, allocbufsize, "default priors for parameters without a line above:");
   memset (&d, 0, sizeof (d));
   default_prior (THETAPRIOR, options, &d);
@@ -4988,6 +4999,15 @@ print_parm_comment(&bufsize, buffer, allocbufsize, "Report M (=migration rate/mu
     print_parm_mutable(&bufsize, buffer, allocbufsize, "joint-block=%s",
                        options->joint_block == JOINT_BLOCK_YES ? "YES"
                        : (options->joint_block == JOINT_BLOCK_NO ? "NO" : "AUTO"));
+    print_parm_comment(&bufsize, buffer, allocbufsize, " ");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "--> joint-priors: the prior of the joint combination, when it should differ from");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   the one the per-locus chains sample under (bayes-priors=). A sampling prior close");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   to the joint estimate (e.g. a narrow split-time window around a first run's");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   Joint D) keeps the reweighting of the stored genealogies from collapsing; the");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   joint combination then reweights to this target prior. The per-locus and All");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   rows stay under bayes-priors=. Same syntax as bayes-priors= (UNIFORMPRIOR,");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   EXPPRIOR, GAMMAPRIOR, NORMALPRIOR, LOGUNIFORMPRIOR), lines are written with the priors");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   Example: joint-priors= SPLIT * * GAMMAPRIOR: 0.0 0.001 0.005 2.0");
     print_parm_proposal(&bufsize, buffer, allocbufsize, options);
     //
     print_parm_prior(&bufsize, buffer, allocbufsize, options);  //<-- print priors into buffer
@@ -7172,6 +7192,25 @@ numbercheck (option_fmt * options, char *var, char *value)
     case 80: /*splitstd-cv=<NO | YES>: the SPLITSTD prior is a prior on the
                coefficient of variation c = S/D (p(S|D) = p_c(S/D)/D)*/
       options->splitstd_cv = (uppercase (value[0]) == 'Y');
+      break;
+    case 81:   /* joint-priors= <same syntax as bayes-priors=>: the target prior of
+                  the joint multi-locus combination; the per-locus chains sample
+                  under bayes-priors= and the joint combination reweights to this
+                  one (a sampling prior close to the joint estimate keeps the
+                  reweighting from collapsing, e.g. for split times) */
+      if (!strncmp (value, "SKY", 3) || !strncmp (value, "sky", 3))
+        usererror ("joint-priors=: skyline priors are not possible\n");
+      {
+        prior_fmt *keep = options->bayes_priors;
+        const long keepnum = options->bayes_priors_num;
+        options->bayes_priors = options->joint_priors;
+        options->bayes_priors_num = options->joint_priors_num;
+        set_bayes_options (value, options);
+        options->joint_priors = options->bayes_priors;
+        options->joint_priors_num = options->bayes_priors_num;
+        options->bayes_priors = keep;
+        options->bayes_priors_num = keepnum;
+      }
       break;
     case 72: /*skyline-times={t1 t2 ...}: boundaries of the skyline=PARAM segments*/
       options->skylinetimes_num = 0;
