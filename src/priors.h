@@ -138,4 +138,5 @@ extern void init_hyperpriorrecord(hyper_fmt ** hyperp, long numparam);
 extern prior_fmt * find_prior_menu(long from, long to, long priortype, option_fmt * options);
 extern void default_prior(long priortype, option_fmt * options, prior_fmt *result);
 
+extern const prior_fmt *joint_target_prior (long p);
 #endif

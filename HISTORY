@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 1   Migrate 6.1.120 joint-priors= sets the priors of the joint
+             combination apart from the per-locus ones, as in 7.0. The
+             per-locus sampler accepts gated migration (out of a daughter only
+             after its split, forward in time) with Mittag-Leffler alpha on the
+             INVARIANT scale: the gate closes a route inside the running clock.
 November 30  Migrate 6.1.119 Mittag-Leffler with growth: rates and rescaled times are
              computed in log space and the Mittag-Leffler function uses its
              asymptotic form beyond 1e50; exp(g t) overflowed, gave NaN

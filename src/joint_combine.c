@@ -79,6 +79,7 @@
 #include "tools.h"
 #include "random.h"
 #include "sighandler.h"
+#include "priors.h"
 #include "joint_combine.h"
 #include "speciate.h"
 #include "joint_ml.h"
@@ -7417,13 +7418,57 @@ jc_cv_repair (world_fmt *world, const jc_layout *ly, double *phi)
     }
 }
 
-/* the prior of coordinate p in the joint sampler (splitstd-cv: S in jc_cv_logprior()) */
+/* the target prior of parameter p in the joint sampler: its joint-priors=
+   line (normalized over that line's own range; the sampler stays inside
+   the bayes-priors= range the genealogies were sampled under, so the joint
+   posterior is truncated to it and the joint marginal likelihood assumes the
+   target mass outside it is negligible), otherwise its bayes-priors= prior
+   (splitstd-cv: S in jc_cv_logprior()) */
 static double
 jc_target_prior (world_fmt *world, long p, double x)
 {
   if (splitcv_is_s (world, p, NULL))
-    return 0.0;
-  return scaling_prior_joint (world, p, x);
+    return 0.0;   /* splitstd-cv: in jc_cv_logprior() */
+  const prior_fmt *t = joint_target_prior (p);
+  if (t == NULL)
+    return scaling_prior_joint (world, p, x);
+  if (x < t->min || x > t->max)
+    return -HUGE_VAL;
+  switch (t->kind)
+    {
+    case UNIFORMPRIOR:
+      return -log (t->max - t->min);
+    case LOGUNIFORMPRIOR:
+      return (x > 0.0 && t->min > 0.0) ? -log (x) - log (log (t->max / t->min)) : -HUGE_VAL;
+    case NORMALPRIOR:
+      {
+        const double sd = t->alpha;   /* the parser keeps a normal prior's std in alpha */
+        const double q = 1.0 / (sd * SQRT2);
+        const double mass = 0.5 * (erf ((t->max - t->mean) * q) - erf ((t->min - t->mean) * q));
+        const double z = (x - t->mean) / sd;
+        if (!(sd > 0.0))
+          return -HUGE_VAL;
+        return LOG2PIHALF - log (sd) - 0.5 * z * z - log (mass);
+      }
+    case EXPPRIOR:
+    case GAMMAPRIOR:
+      {
+        static double *cb = NULL;   /* per parameter; 0 = not yet computed */
+        static long ncb = 0;
+        const double a = t->kind == EXPPRIOR ? 1.0 : t->alpha;
+        if (p >= ncb)
+          {
+            cb = (double *) myrealloc (cb, (size_t) (p + 1) * sizeof (double));
+            for (; ncb <= p; ncb++)
+              cb[ncb] = 0.0;
+          }
+        if (cb[p] <= 0.0)   /* the rate that gives the stated mean inside [min, max], as bayes-priors= */
+          cb[p] = find_beta_truncgamma (t->mean, a, t->min, t->max);
+        return logpdf_truncgamma (a, cb[p], t->min, t->max, x);
+      }
+    default:
+      return scaling_prior_joint (world, p, x);
+    }
 }
 
 static long
@@ -8592,6 +8637,16 @@ jc_print_note (world_fmt *world, FILE *out)
                   "        all sites missing) %s left out of the Joint (%s factor is exactly 1)\n",
              jc_nodata_loci, jc_nodata_loci > 1 ? "es" : "", jc_nodata_loci > 1 ? "are" : "is",
              jc_nodata_loci > 1 ? "their" : "its");
+  {
+    long p, nt = 0;
+    for (p = 0; p < world->numparam; p++)
+      if (joint_target_prior (p) != NULL)
+        nt++;
+    if (nt > 0)
+      FPRINTF (out, "        The Joint rows of %li parameter%s use the joint-priors= target prior;\n"
+                    "        the per-locus and All rows use the sampling prior (bayes-priors=)\n",
+               nt, nt > 1 ? "s" : "");
+  }
   if (js != NULL && js->done)
     {
       /* the split-time spread S: a stored genealogy's split term is a product
