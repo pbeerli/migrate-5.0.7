@@ -573,7 +573,9 @@ static double mlh_logS_mig(world_fmt *world, long pop, double dt)
 /* migration out of a daughter population (forward in time): backwards, a
    lineage may take route i into a daughter only up to its mean split time
    (species_mig_gate(), as time_to_migration() and probg_treetimes_local());
-   only with alpha = 1 (main.c refuses Mittag-Leffler with such routes) */
+   the gate closes the route inside a running clock (the clock does not
+   restart at D). With alpha < 1 only on the INVARIANT scale (main.c), where
+   the clock time u = int lambda(s) ds stays additive (6.1.120) */
 static boolean mlh_gated(world_fmt *world)
 {
   return world->has_speciation && species_mig_gated_model(world);
@@ -916,6 +918,52 @@ long mlh_spells(world_fmt *world, double **buf, long *alloc)
   return n;
 }
 
+/* ---- events of the current genealogy for sharp splits in the joint
+   combination (joint_combine.c, 6.1.120): the spells there depend on where
+   the crossings sit, so the events travel too and the joint rebuilds the
+   spells with every crossing of a split at its time. Records of JML_SPW
+   doubles appended at record index 'at' of *buf: a header (number of
+   events, age of the first event, its lineage counts: count of population p
+   times 2^(17 p)), then per event its age, code ((type * numpop + below) *
+   numpop + above, type 0 tip/other, 1 coalescence, 2 migration, 3 split)
+   and its change of the lineage counts (change of population p + 512,
+   times 1024^p; the last event, the root, has none). Returns the number of
+   records. ---- */
+long mlh_events(world_fmt *world, double **buf, long *alloc, long at)
+{
+  static mlh_list L;
+  const long numpop = world->numpop;
+  long i, p, need;
+  mlh_from_tl(&L, world->treetimes, -1.0, numpop);
+  need = JML_SPW * (at + 1 + L.n);
+  if (*alloc < need)
+    {
+      *alloc = need + 64;
+      *buf = (double *) myrealloc(*buf, (size_t) *alloc * sizeof(double));
+    }
+  double *h = *buf + JML_SPW * at;
+  double kc = 0.0;
+  for (p = 0; p < numpop; p++)
+    kc += (double) (L.n > 0 ? L.k[p] : 0) * ldexp(1.0, (int) (17 * p));
+  h[0] = (double) L.n;
+  h[1] = L.n > 0 ? L.ev[0].age : 0.0;
+  h[2] = kc;
+  for (i = 0; i < L.n; i++)
+    {
+      const mlh_event *e = &L.ev[i];
+      double *r = h + JML_SPW * (1 + i);
+      const long type = e->type == 'c' ? 1 : (e->type == 'm' ? 2 : (e->type == 'd' ? 3 : 0));
+      double dc = 0.0;
+      r[0] = e->age;
+      r[1] = (double) ((type * numpop + e->below) * numpop + e->above);
+      if (i + 1 < L.n)
+        for (p = 0; p < numpop; p++)
+          dc += (double) (L.k[(i + 1) * numpop + p] - L.k[i * numpop + p] + 512) * ldexp(1.0, (int) (10 * p));
+      r[2] = dc;
+    }
+  return 1 + L.n;
+}
+
 /* log p(G|params) from the spells with the run's own Mittag-Leffler
    functions: equals mlh_probg_treetimes() (a check of the spells; with
    growth as mlh_logp_perpop(), from the spell's start) */
@@ -935,12 +983,17 @@ double mlh_spells_logp(world_fmt *world, const double *sp, long n)
       const double alpha = mlh_alpha(world, pop);
       const double lam = mlh_lambda(world, pop, k);
       const double g = mlh_growth(world, pop);
-      if (world->timeelements > 2)
-        {   /* skyline=PARAM segments: as mlh_logp_perpop_sky() (not gated) */
+      if (world->timeelements > 2 || mlh_gated(world))
+        {   /* skyline=PARAM segments or gated routes: as mlh_logp_perpop_sky() */
           const double age = a0 + dt;
           const long sb = mlh_seg(world, age);
           const double A = (k > 1) ? k * (k - 1) * mlh_pairrate_s(world, pop, sb) / 2.0 : 0.0;
-          const double B = k * mlh_migtotal_s(world, pop, sb);
+          const double B = k * (mlh_gated(world) ? mlh_migtotal_at(world, pop, sb, age) : mlh_migtotal_s(world, pop, sb));
+          if (kind >= 2 && mlh_gated(world) && age > mlh_route_gate(world, m2mmm(kind - 2, pop, numpop)))
+            {
+              logp += (double) -HUGE;
+              continue;
+            }
           const double gt = (g != 0.0) ? g * (age - mlh_gstart(world, pop, sb)) : 0.0;
           const double u = mlh_lu_spell(world, pop, k, a0, age);
           if (kind == 0)
@@ -1259,6 +1312,36 @@ static double mlh_clocks_s(world_fmt *world, long pop, long kcoal, long which,
           logq += log(mlh_migrate_s(world, which, pop, seg));
         }
       return logq - mlh_migexp_s(world, pop, seg, t0, t0 + dt);
+    }
+  if (mlh_gated(world))
+    {   /* alpha < 1: every route has its own clock; one whose draw falls
+           beyond its gate has no event (time_to_migration()), so it
+           survives at most up to the gate */
+      const double mu = world->options->mu_rates[world->locus];
+      long i;
+      for (i = world->mstart[pop]; i < world->mend[pop]; i++)
+        {
+          long from, to;
+          double end, lm;
+          if (world->options->custm2[i] == '0')
+            continue;
+          m2mm(i, world->numpop, &from, &to);
+          lm = mlh_rate(world, world->data->geo[i] * migration_M(world, i, pop)
+                        * world->timek[seg * world->numpop2 + i] / mu, alpha);
+          if (from == which)
+            {
+              if (t0 + dt > mlh_route_gate(world, i))
+                return (double) -HUGE;
+              logq += mlh_logf(lm, alpha, dt);
+              continue;
+            }
+          end = mlh_route_gate(world, i) - t0;
+          if (end > dt)
+            end = dt;
+          if (end > 0.0)
+            logq += mlh_logS(lm, alpha, end);
+        }
+      return logq;
     }
   if (mlh_gated(world))
     {   /* alpha < 1: every route has its own clock; one whose draw falls

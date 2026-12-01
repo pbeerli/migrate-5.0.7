@@ -85,3 +85,5 @@ example/twoswisstowns.assign
 src/#mcmc1.c#
 src/.#mcmc1.c
 example-saved/tmp/
+*.orig
+*.rej

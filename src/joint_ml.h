@@ -47,10 +47,12 @@ extern void jml_spells_prepare (double *sp, long n, long numpop);
    population; scale, lc: the clock's time scale (mittag-leffler-scale; lc
    log sites of the locus). With growth (g != 0) only the INVARIANT scale:
    the clock runs u = int lambda(s) ds, lambda(s) = k(k-1)/(mu inh Theta)
-   e^{g s} + k M_tot / mu (mlh_u_scaled()) */
+   e^{g s} + k M_tot / mu (mlh_u_scaled()). dg (6.1.120, INVARIANT scale,
+   HUGE_VAL: none): the population's routes are gated, their part of the
+   clock runs only below dg, a migration above it has density 0 */
 extern double jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
                             double theta, const double *M, const jml_alpha *A, int scale, double lc,
-                            double g);
+                            double g, double dg);
 
 /* one population's inner integral at fixed alpha over Theta (prior given by
    logprior on [tlo, thi]) and its r free immigration rates, each U(0, mmax)
@@ -79,13 +81,18 @@ typedef struct
   const double *segt;
   int skytype;
   double skya, skyb;
+  /* gated routes (6.1.120): the migration part only below dgate */
+  int gated;
+  double dgate;
 } jml_inner;
 
 /* the same with skyline segments: tau[s] multiplies Theta in segment s
-   (segment starts segt[0..ns]); migration rates have no multipliers */
+   (segment starts segt[0..ns]); migration rates have no multipliers; with
+   growth (g != 0, INVARIANT scale) the growth restarts at every segment
+   start */
 extern double jml_pop_logp_sky (const double *sp, long n, long numpop, double mu, double inh,
                                 double theta, const double *M, const jml_alpha *A, int scale, double lc,
-                                long ns, const double *segt, const double *tau);
+                                long ns, const double *segt, const double *tau, double g);
 
 extern double jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
                              double inh, const jml_alpha *A, int scale, double lc, jml_inner *inner);
