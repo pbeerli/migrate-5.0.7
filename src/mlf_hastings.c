@@ -711,6 +711,22 @@ static double mlh_lu_spell(world_fmt *world, long pop, long kp, double a, double
   long s = mlh_seg(world, a), last = mlh_seg(world, b);
   const boolean gated = mlh_gated(world);
   double u = -HUGE_VAL;
+  if (g == 0.0 && !gated && (alpha >= 1.0 || world->options->mlscale == ML_SCALE_INVARIANT))
+    {   /* no growth: u = sum (A + B)(y - x) cannot overflow; summed directly
+           (6.1.122: the log-space sum of 6.1.119 made skyline runs ~45% slower) */
+      const long s0 = s;
+      double ul = 0.0;
+      for (; s <= last; s++)
+        {
+          const double x = (s == s0) ? a : world->times[s];
+          const double y = (s == last) ? b : world->times[s + 1];
+          const double A = (kp > 1) ? kp * (kp - 1) * mlh_pairrate_s(world, pop, s) / 2.0 : 0.0;
+          const double B = (kp > 0) ? kp * mlh_migtotal_s(world, pop, s) : 0.0;
+          if (y > x && A + B > 0.0)
+            ul += (A + B) * (y - x);
+        }
+      return ul > 0.0 ? log(ul) : -HUGE_VAL;
+    }
   for (; s <= last; s++)
     {
       double x = (s == mlh_seg(world, a)) ? a : world->times[s];
@@ -760,7 +776,7 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
           else
             B = kb[x] * mlh_migtotal_s(world, x, s);
           const double gt = (g != 0.0) ? g * (e->age - mlh_gstart(world, x, s)) : 0.0;
-          lle = mlh_lse(mlh_log(A) + gt, mlh_log(B));
+          lle = (g == 0.0) ? mlh_log(A + B) : mlh_lse(mlh_log(A) + gt, mlh_log(B));
           lrate = (e->type == 'c') ? mlh_log(mlh_pairrate_s(world, x, s)) + gt
             : mlh_log(mlh_migrate_s(world, e->above, x, s));
           logp += (lle == -HUGE_VAL || lrate == -HUGE_VAL) ? MLH_LOG0
@@ -1000,7 +1016,7 @@ double mlh_spells_logp(world_fmt *world, const double *sp, long n)
             logp += mlh_logS_u(u, alpha);
           else
             {
-              const double lle = mlh_lse(mlh_log(A) + gt, mlh_log(B));
+              const double lle = (g == 0.0) ? mlh_log(A + B) : mlh_lse(mlh_log(A) + gt, mlh_log(B));
               const double lrate = (kind == 1) ? mlh_log(mlh_pairrate_s(world, pop, sb)) + gt
                 : mlh_log(mlh_migrate_s(world, kind - 2, pop, sb));
               logp += (lle == -HUGE_VAL || lrate == -HUGE_VAL) ? MLH_LOG0

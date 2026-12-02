@@ -6043,7 +6043,7 @@ jc_ml_term_sp (const jc_layout *ly, const double *st, const double *spp, long n,
   return jml_pop_logp (spp, n, ly->numpop, st[ly->off_mu],
                        st[ly->off_inh], jc_value (ly, phi, pop), M, jc_ml_table (alpha),
                        ly->mlscale, st[ly->off_lc], g != 0.0 ? g : 0.0,
-                       ly->mlgate_k[pop] >= 0 ? phi[ly->split_pmu[ly->mlgate_k[pop]]] : HUGE_VAL);
+                       ly->mlgate_k[pop] >= 0 ? phi[ly->split_pmu[ly->mlgate_k[pop]]] : HUGE_VAL, NULL);
 }
 
 /* Mittag-Leffler: log density of population pop's spells at phi (sharp
@@ -6173,6 +6173,7 @@ jc_ml_lognorm_set (world_fmt *world, const jc_layout *ly, const double *st, cons
    around it; warm start per growth slot */
 #define JC_MLG_TMAX 200   /* trapezoid points on each side of the mode */
 #define JC_MLG_CUT 18.0   /* ... until the integrand is this many log units below its maximum */
+#define JC_MLG_CORE 8.0   /* step sd within this many log units of the maximum, doubling steps beyond */
 typedef struct
 {
   world_fmt *world;
@@ -6264,49 +6265,84 @@ jc_mlg_shared (const jc_mlgset *c, double *zwarm, int *started)
   *zwarm = z;
   if (!(h0 > -HUGE_VAL))
     return -HUGE_VAL;
-  /* trapezoid rule in z, step sd from the mode outward until the integrand
-     is JC_MLG_CUT log units below its maximum (the 9-point Gauss-Hermite
-     rule missed up to 0.05 log units in the tails without data). The
-     integrand is analytic in a strip around the real axis: without data it
-     is close to the logistic density of the uniform prior in z (poles at
-     +-i pi), whose trapezoid error at step 2 is about e^(-pi^2) = 5e-5
-     relative; with data close to a Gaussian (sd from the Hessian),
-     negligible (6.1.120: step sd/2 and 30 log units took about three times
-     as long for the same result) */
+  /* trapezoid rule in z, step sd from the mode outward while the integrand
+     is within JC_MLG_CORE log units of its maximum. The integrand is
+     analytic in a strip around the real axis: without data it is close to
+     the logistic density of the uniform prior in z (poles at +-i pi), whose
+     trapezoid error at step 2 is about e^(-pi^2) = 5e-5 relative; with data
+     close to a Gaussian (sd from the Hessian), negligible. In z the tails
+     decay only exponentially (the logit Jacobian; the likelihood flattens as
+     g nears its bound), which took about 40 points at step sd: beyond the
+     core (6.1.122) each side continues with segments of doubling length,
+     each integrated exactly for a log-linear integrand, until it is
+     JC_MLG_CUT log units below the maximum; the rest as an exponential tail.
+     The core's last node carries half weight (the trapezoid ends there) */
   double sd = 1.0 / sqrt (hpp < -1e-8 ? -hpp : 1e-8);
   if (sd > 2.0)   /* flat at the mode: z beyond +-15 carries no mass */
     sd = 2.0;
   const double step = sd;
-  double tv[2 * JC_MLG_TMAX + 1];
-  long nlo = 0, nhi = 0;
+  double tv[2 * JC_MLG_TMAX + 8];
+  long nt = 0, side;
   mx = h0;
-  tv[JC_MLG_TMAX] = h0;
-  for (i = 1; i <= JC_MLG_TMAX; i++)
+  tv[nt++] = h0 + log (step);
+  for (side = -1; side <= 1; side += 2)
     {
-      const double hv = jc_mlg_h (c, z + step * (double) i);
-      tv[JC_MLG_TMAX + i] = hv;
-      nhi = i;
-      if (hv > mx)
-        mx = hv;
-      if (!(hv > mx - JC_MLG_CUT))
-        break;
-    }
-  for (i = 1; i <= JC_MLG_TMAX; i++)
-    {
-      const double hv = jc_mlg_h (c, z - step * (double) i);
-      tv[JC_MLG_TMAX - i] = hv;
-      nlo = i;
-      if (hv > mx)
-        mx = hv;
-      if (!(hv > mx - JC_MLG_CUT))
-        break;
+      double zc = z, hc = h0, hp = h0, sp = step;
+      int tail = 0;
+      for (i = 1; i <= JC_MLG_TMAX && nt < 2 * JC_MLG_TMAX + 6; i++)
+        {
+          if (!tail)
+            {
+              const double hv = jc_mlg_h (c, z + side * step * (double) i);
+              if (hv > mx)
+                mx = hv;
+              hp = hc;
+              zc = z + side * step * (double) i;
+              hc = hv;
+              if (hv > mx - JC_MLG_CORE)
+                {
+                  tv[nt++] = hv + log (step);
+                  continue;
+                }
+              /* the core ends here: half weight */
+              tv[nt++] = hv + log (0.5 * step);
+              if (!(hv > mx - JC_MLG_CUT))
+                break;
+              tail = 1;
+              sp = step;
+              continue;
+            }
+          /* tail: a segment of twice the previous length (at most 4), the
+             integral of exp(linear) between its ends */
+          const double S = (2.0 * sp < 4.0) ? 2.0 * sp : 4.0;
+          const double zn = zc + side * S, hn = jc_mlg_h (c, zn);
+          if (!(hn > -HUGE_VAL))
+            break;
+          const double hi = hn > hc ? hn : hc, dlt = fabs (hn - hc);
+          tv[nt++] = hi + log (S) + (dlt > 1e-10 ? log (-expm1 (-dlt)) - log (dlt) : 0.0);
+          if (hn > mx)
+            mx = hn;
+          hp = hc;
+          hc = hn;
+          zc = zn;
+          sp = S;
+          if (!(hn > mx - JC_MLG_CUT))
+            {   /* the rest, if still decaying: e^hn / rate */
+              const double r = (hp - hn) / S;
+              if (r > 1e-3)
+                tv[nt++] = hn - log (r);
+              break;
+            }
+          if (fabs (zc - z) > 60.0)
+            break;
+        }
     }
   if (mx == -HUGE_VAL)
     return -HUGE_VAL;
-  for (i = JC_MLG_TMAX - nlo; i <= JC_MLG_TMAX + nhi; i++)
+  for (i = 0; i < nt; i++)
     if (tv[i] > -HUGE_VAL)
       sum += exp (tv[i] - mx);
-  const double res = mx + log (sum) + log (step);
+  const double res = mx + log (sum);
   static long nchk = 0;
   if (getenv ("MIGRATE_JML_GSHCHECK") != NULL && nchk++ < atol (getenv ("MIGRATE_JML_GSHCHECK")))
     {   /* test only, the first MIGRATE_JML_GSHCHECK integrals: the same
@@ -7701,12 +7737,15 @@ jc_local_boot (jc_local *J, const double *pts, long K, long B, double *D)
       double *orig = (double *) mycalloc ((size_t) K, sizeof (double));
       double *col = (double *) mycalloc ((size_t) n, sizeof (double));
       long *cnt = (long *) mycalloc ((size_t) n, sizeof (long));
-      for (s = 0; s < n; s++)
-        {
-          const double *st = Ll->st + s * ly->nrow;
-          for (k = 0; k < K; k++)
+      /* trace points outside: each point's Mittag-Leffler tables are built
+         once (jc_ml_table() keeps a few alphas; genealogies outside rebuilt
+         them for every term) */
+      for (k = 0; k < K; k++)
+        for (s = 0; s < n; s++)
+          {
+            const double *st = Ll->st + s * ly->nrow;
             t[s * K + k] = jc_full_term (ly, J->active, st, JC_SP (Ll, s), pts + k * ly->nphi, st[ly->off_mu]) - Ll->logz[s];
-        }
+          }
       for (k = 0; k < K; k++)
         {
           for (s = 0; s < n; s++)

@@ -167,6 +167,8 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
 	  approxlsum = sumbezier(100L, heat1, val1, 
 				 heat0, val0, 
 				 heat2, val2, &ratio2);
+	  if (hc < 3)   /* the Bezier handles need three chains: BTI = TI */
+	    approxlsum = lsum0;
 	  ratio += val1;
 	  /* the strip from the hottest chain to beta = 0, as the stepping
 	     stones take it: beta_min times its mean log L */

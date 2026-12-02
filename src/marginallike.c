@@ -106,8 +106,13 @@ MYREAL sumbezier(long intervals, MYREAL x0, MYREAL y0, MYREAL x1, MYREAL y1, MYR
   oldx = x0;
   oldy = y0;
   //fprintf(stdout,"\n\n%f %f %f %f %f %f\n",x2,y2,sx0,sy0, x0,y0);
-  for(t=inv_interval; t <= 1.0; t += inv_interval)
+  long it;
+  /* integer steps: summing inv_interval 100 times overshoots 1.0 and the
+     old loop (t <= 1.0) skipped the last slice, which made BTI too high by
+     about 3 Delta-beta |mean log L| / intervals (fixed 2026-12-02) */
+  for(it = 1; it <= intervals; it++)
     {
+      t = it * inv_interval;
       onet  = 1.0 - t;
       onet2 = onet * onet;
       onet3 = onet2 * onet;

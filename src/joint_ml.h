@@ -14,6 +14,7 @@ typedef struct
   double *S, *S2;   /* log S and its spline second derivatives */
   double *F, *F2;   /* log f */
   double *cS, *cF;  /* per interval: cubic coefficients in t = (lu - lu_j) / h */
+  double lga, lg1a; /* lgamma(alpha), lgamma(1 + alpha) (small-u branches) */
 } jml_alpha;
 
 extern void jml_table_init (double amin, double amax);
@@ -49,10 +50,13 @@ extern void jml_spells_prepare (double *sp, long n, long numpop);
    the clock runs u = int lambda(s) ds, lambda(s) = k(k-1)/(mu inh Theta)
    e^{g s} + k M_tot / mu (mlh_u_scaled()). dg (6.1.120, INVARIANT scale,
    HUGE_VAL: none): the population's routes are gated, their part of the
-   clock runs only below dg, a migration above it has density 0 */
+   clock runs only below dg, a migration above it has density 0. pre
+   (6.1.122, or NULL): jml_grow_pre() of the spells at this g and dg */
 extern double jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
                             double theta, const double *M, const jml_alpha *A, int scale, double lc,
-                            double g, double dg);
+                            double g, double dg, const double *pre);
+#define JML_PREW 4
+extern void jml_grow_pre (const double *sp, long n, double g, double dg, double *pre);
 
 /* one population's inner integral at fixed alpha over Theta (prior given by
    logprior on [tlo, thi]) and its r free immigration rates, each U(0, mmax)

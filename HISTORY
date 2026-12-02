@@ -12,6 +12,12 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 2   Migrate 6.1.122 BTI skipped the last 3% of its Bezier segment
+             (loop overshoot) and was too high in every earlier version; fixed.
+             The window move hung on Mittag-Leffler genealogies with very long
+             intervals: exp(Q dt) by scaling and squaring there. Joint with
+             shared growth about 2x faster; skyline sampler slowdown of 6.1.119
+             mostly undone.
 December 1   Migrate 6.1.121 Mittag-Leffler alpha in the joint combination with
              shared growth rates, sharp splits and gated migration (ported from
              7.0.144). Patch backups (src/*.orig) no longer tracked.
