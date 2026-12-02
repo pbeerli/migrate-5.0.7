@@ -1,8 +1,8 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.93
+# Migrate 6.1.122
 
-Released November 2026
+Released December 2026
 
 Migrate estimates effective population sizes, migration rates, divergence
 times and related parameters of n populations from genetic data. It uses
@@ -195,4 +195,4 @@ HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTIO
 CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
 OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Last update: November 17, 2026
+Last update: December 2, 2026
