@@ -226,6 +226,8 @@ jml_alpha_set (jml_alpha *A, double alpha)
   double w[4];
   A->alpha = alpha;
   A->one = alpha >= JML_AONE;
+  A->lga = lgamma (alpha);
+  A->lg1a = lgamma (1.0 + alpha);
   if (A->one)
     return;
   if (A->S == NULL)
@@ -297,7 +299,16 @@ jml_alpha_free (jml_alpha *A)
   memset (A, 0, sizeof (*A));
 }
 
-static inline double
+/* the evaluation's hot helpers: inlined into the spell loops whatever the
+   compiler's (link-time) inlining decides (6.1.122: a 25% slowdown of the
+   normalizer came and went with unrelated code in jml_pop_logp()) */
+#if defined(__GNUC__) || defined(__clang__)
+#define JML_HOT static inline __attribute__ ((always_inline))
+#else
+#define JML_HOT static inline
+#endif
+
+JML_HOT double
 jml_spl (const double *c, double lu)
 {
   const double x = (lu - JML_LU0) * (1.0 / JML_LUH);
@@ -322,14 +333,14 @@ jml_exact (void)
   return on;
 }
 
-inline double
-jml_logS (const jml_alpha *A, double lu)
+JML_HOT double
+jml_logS_i (const jml_alpha *A, double lu)
 {
   const double a = A->alpha;
   if (A->one)
     return -exp (lu);
   if (lu < JML_LU0)   /* u -> 0: S = 1 - u^a / Gamma(1 + a) */
-    return log1p (-exp (a * lu - lgamma (1.0 + a)));
+    return log1p (-exp (a * lu - A->lg1a));
   if (lu > jml_luhi)  /* u -> inf: S ~ u^-a / Gamma(1 - a) */
     return A->S[JML_NLU - 1] - a * (lu - jml_luhi);
   if (jml_exact ())
@@ -337,14 +348,14 @@ jml_logS (const jml_alpha *A, double lu)
   return jml_spl (A->cS, lu);
 }
 
-double
-jml_logf (const jml_alpha *A, double lu)
+JML_HOT double
+jml_logf_i (const jml_alpha *A, double lu)
 {
   const double a = A->alpha;
   if (A->one)
     return -exp (lu);
   if (lu < JML_LU0)   /* f = u^(a-1) / Gamma(a) */
-    return (a - 1.0) * lu - lgamma (a);
+    return (a - 1.0) * lu - A->lga;
   if (lu > jml_luhi)  /* f ~ a u^(-a-1) / Gamma(1 - a) */
     return A->F[JML_NLU - 1] - (a + 1.0) * (lu - jml_luhi);
   if (jml_exact ())
@@ -352,7 +363,187 @@ jml_logf (const jml_alpha *A, double lu)
   return jml_spl (A->cF, lu);
 }
 
+inline double
+jml_logS (const jml_alpha *A, double lu)
+{
+  return jml_logS_i (A, lu);
+}
+
+double
+jml_logf (const jml_alpha *A, double lu)
+{
+  return jml_logf_i (A, lu);
+}
+
 /* ------------------------------------------------------- spells */
+
+/* log(e^x + e^y) */
+JML_HOT double
+jml_lse (double x, double y)
+{
+  if (x == -HUGE_VAL)
+    return y;
+  if (y == -HUGE_VAL)
+    return x;
+  return x > y ? x + log1p (exp (y - x)) : y + log1p (exp (x - y));
+}
+
+/* log k and log(k(k-1)) for lineage counts (tabulated up to JML_KTAB) */
+#define JML_KTAB 4096
+static double jml_lkt[JML_KTAB], jml_lkkt[JML_KTAB];
+static int jml_ktinit = 0;
+
+static void
+jml_ktab_init (void)
+{
+  long k;
+  jml_lkt[0] = jml_lkkt[0] = jml_lkkt[1] = -HUGE_VAL;
+  for (k = 1; k < JML_KTAB; k++)
+    {
+      jml_lkt[k] = log ((double) k);
+      if (k > 1)
+        jml_lkkt[k] = log ((double) k * (double) (k - 1));
+    }
+  jml_ktinit = 1;
+}
+
+static inline double
+jml_logk (long k)
+{
+  if (!jml_ktinit)
+    jml_ktab_init ();
+  return k < JML_KTAB ? jml_lkt[k] : log ((double) k);
+}
+
+static inline double
+jml_logkk (long k)
+{
+  if (!jml_ktinit)
+    jml_ktab_init ();
+  return k < JML_KTAB ? jml_lkkt[k] : log ((double) k * (double) (k - 1));
+}
+
+/// per-spell parts of the growth/gate clock at a fixed growth rate g and
+/// gate dg (JML_PREW per spell): [0] log(k(k-1)) + g a0 + log(expm1(g dt)/g)
+/// (-inf for k < 2), [1] log(k ov), ov the spell's part below the gate (dt
+/// without one; -inf if none), [2] g (a0 + dt), [3] 1 for a migration above
+/// the gate (density 0); u = cpair e^[0] + mrate e^[1] as mlh_logu_exp()
+void
+jml_grow_pre (const double *sp, long n, double g, double dg, double *pre)
+{
+  long i;
+  for (i = 0; i < n; i++)
+    {
+      const long kind = JML_PKIND (sp[JML_SPW * i]);
+      const double k = (double) JML_PK (sp[JML_SPW * i]);
+      const double dt = exp (sp[JML_SPW * i + 1]), a0 = sp[JML_SPW * i + 2];
+      double *pr = pre + JML_PREW * i;
+      double ov = dt;
+      pr[3] = 0.0;
+      if (dg < HUGE_VAL)
+        {
+          ov = (a0 + dt < dg ? a0 + dt : dg) - a0;
+          if (kind >= 2 && a0 + dt > dg * (1.0 + 1e-12))
+            pr[3] = 1.0;
+        }
+      pr[0] = k > 1.0 ? mlh_logu_exp (k * (k - 1.0), 0.0, g, a0, dt) : -HUGE_VAL;
+      pr[1] = (ov > 0.0 && k > 0.0) ? log (k * ov) : -HUGE_VAL;
+      pr[2] = g * (a0 + dt);
+    }
+}
+
+/* jml_pop_logp() with growth or a gate, the per-spell clock parts given
+   (pre, jml_grow_pre()): log u = lse(log cpair + pre0, log mrate + pre1).
+   Its own function: the loops are hot and compiled better apart */
+static inline double
+jml_pop_logp_pre (const double *sp, long n, const double *pre, const double *lrate, double cpair,
+                  double mrate, const jml_alpha *A)
+{
+  double v = 0.0;
+  long i;
+  const double lcp = log (cpair), lmr = mrate > 0.0 ? log (mrate) : -HUGE_VAL;
+  for (i = 0; i < n; i++)
+    {
+      const long kind = JML_PKIND (sp[JML_SPW * i]);
+      const double *pr = pre + JML_PREW * i;
+      if (pr[3] != 0.0)
+        return -HUGE_VAL;
+      const double lu = jml_lse (pr[0] + lcp, pr[1] + lmr);
+      if (kind >= 2 && lrate[kind] == -HUGE_VAL)
+        return -HUGE_VAL;
+      if (lu == -HUGE_VAL)
+        {
+          if (kind > 0)
+            return -HUGE_VAL;
+          continue;
+        }
+      const double lr = kind > 0 ? lrate[kind] + (kind == 1 ? pr[2] : 0.0) : 0.0;
+      if (A->one)
+        v += lr - (lu > log (HUGE) ? HUGE : exp (lu));
+      else if (kind == 0)
+        v += jml_logS_i (A, lu);
+      else
+        v += jml_logf_i (A, lu) + lr;
+    }
+  return v;
+}
+
+/* jml_pop_logp() with growth or a gate (INVARIANT scale): u from the
+   spell's start a0 and length; with a gate dg (6.1.120) the migration part
+   of the clock runs only below dg (no restart there), and a migration above
+   it has density 0. log u = lse(log(k(k-1) cpair) + g a0 + log(expm1(g dt)/g),
+   log(k mrate ov)) as mlh_logu_exp(), with the logs of cpair, mrate, |g|
+   once per call and of k, k(k-1) from a table (6.1.122) */
+static __attribute__ ((noinline)) double
+jml_pop_logp_grow (const double *sp, long n, const double *lrate, double cpair, double mrate,
+                   const jml_alpha *A, double g, double dg)
+{
+  double v = 0.0;
+  long i;
+  const double lcp = log (cpair), lmr = mrate > 0.0 ? log (mrate) : -HUGE_VAL;
+  const double lag = g != 0.0 ? log (fabs (g)) : 0.0;
+  for (i = 0; i < n; i++)
+    {
+      const long kind = JML_PKIND (sp[JML_SPW * i]);
+      const long kk = JML_PK (sp[JML_SPW * i]);
+      const double k = (double) kk;
+      const double ldt = sp[JML_SPW * i + 1], dt = exp (ldt), a0 = sp[JML_SPW * i + 2];
+      double lov = ldt;
+      if (dg < HUGE_VAL)
+        {
+          const double ov = (a0 + dt < dg ? a0 + dt : dg) - a0;
+          lov = ov > 0.0 ? log (ov) : -HUGE_VAL;
+          if (kind >= 2 && a0 + dt > dg * (1.0 + 1e-12))   /* the stored event may round above it */
+            return -HUGE_VAL;
+        }
+      /* log u in log space: exp(g a0) overflows for g a0 > 709 */
+      double lco = -HUGE_VAL;
+      if (kk > 1)
+        {
+          const double x = g * dt;
+          const double le = x == 0.0 ? ldt
+            : (x > 0.0 ? ((x > 30.0) ? x + log1p (-exp (-x)) : log (expm1 (x))) : log (-expm1 (x))) - lag;
+          lco = lcp + jml_logkk (kk) + g * a0 + le;
+        }
+      const double lu = jml_lse (lco, (kk > 0 && lov > -HUGE_VAL) ? lmr + jml_logk (kk) + lov : -HUGE_VAL);
+      if (kind >= 2 && lrate[kind] == -HUGE_VAL)
+        return -HUGE_VAL;
+      if (lu == -HUGE_VAL)
+        {
+          if (kind > 0)
+            return -HUGE_VAL;
+          continue;
+        }
+      const double lr = kind > 0 ? lrate[kind] + (kind == 1 ? g * (a0 + dt) : 0.0) : 0.0;
+      if (A->one)
+        v += lr - (lu > log (HUGE) ? HUGE : exp (lu));
+      else if (kind == 0)
+        v += jml_logS_i (A, lu);
+      else
+        v += jml_logf_i (A, lu) + lr;
+    }
+  return v;
+}
 
 /// log density of one population's spells; M[j]: rate of a lineage of the
 /// population moving to j (0 when there is no route). The spells carry log dt
@@ -362,7 +553,7 @@ jml_logf (const jml_alpha *A, double lu)
 double
 jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
               double theta, const double *M, const jml_alpha *A, int scale, double lc,
-              double g, double dg)
+              double g, double dg, const double *pre)
 {
   double mtot = 0.0, v = 0.0, lrate[3 + 2];
   long i, j, lastk = -1;
@@ -378,44 +569,10 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
   const double mrate = mtot / mu;
   const double a = A->alpha, ia = 1.0 / a;
   lrate[1] = log (2.0 * cpair);
+  if (pre != NULL && (g != 0.0 || dg < HUGE_VAL))
+    return jml_pop_logp_pre (sp, n, pre, lrate, cpair, mrate, A);
   if (g != 0.0 || dg < HUGE_VAL)
-    {   /* growth or a gate (INVARIANT scale): u from the spell's start a0
-           and length; with a gate dg (6.1.120) the migration part of the
-           clock runs only below dg (no restart there), and a migration
-           above it has density 0 */
-      for (i = 0; i < n; i++)
-        {
-          const long kind = JML_PKIND (sp[JML_SPW * i]);
-          const double k = (double) JML_PK (sp[JML_SPW * i]);
-          const double dt = exp (sp[JML_SPW * i + 1]), a0 = sp[JML_SPW * i + 2];
-          double bm = k * mrate;
-          if (dg < HUGE_VAL)
-            {
-              const double ov = (a0 + dt < dg ? a0 + dt : dg) - a0;
-              bm = ov > 0.0 ? bm * ov / dt : 0.0;
-              if (kind >= 2 && a0 + dt > dg * (1.0 + 1e-12))   /* the stored event may round above it */
-                return -HUGE_VAL;
-            }
-          /* log u in log space: exp(g a0) overflows for g a0 > 709 */
-          const double lu = mlh_logu_exp (k > 1.0 ? k * (k - 1.0) * cpair : 0.0, bm, g, a0, dt);
-          if (kind >= 2 && lrate[kind] == -HUGE_VAL)
-            return -HUGE_VAL;
-          if (lu == -HUGE_VAL)
-            {
-              if (kind > 0)
-                return -HUGE_VAL;
-              continue;
-            }
-          const double lr = kind > 0 ? lrate[kind] + (kind == 1 ? g * (a0 + dt) : 0.0) : 0.0;
-          if (A->one)
-            v += lr - (lu > log (HUGE) ? HUGE : exp (lu));
-          else if (kind == 0)
-            v += jml_logS (A, lu);
-          else
-            v += jml_logf (A, lu) + lr;
-        }
-      return v;
-    }
+    return jml_pop_logp_grow (sp, n, lrate, cpair, mrate, A, g, dg);
   for (i = 0; i < n; i++)
     {
       const long kind = JML_PKIND (sp[JML_SPW * i]);
@@ -444,9 +601,9 @@ jml_pop_logp (const double *sp, long n, long numpop, double mu, double inh,
         {
           const double lu = lls * ia + ldt;
           if (kind == 0)
-            v += jml_logS (A, lu);
+            v += jml_logS_i (A, lu);
           else
-            v += jml_logf (A, lu) + lls * ia - ll + lrate[kind];
+            v += jml_logf_i (A, lu) + lls * ia - ll + lrate[kind];
         }
     }
   return v;
@@ -581,7 +738,17 @@ typedef struct
   long m[2];
   double *M;          /* numpop scratch */
   double *spr;        /* spells with every migration mapped to route 0 */
+  double *pre;        /* jml_grow_pre() of spr at a fixed g / gate, or NULL */
 } jml_ctx;
+
+static int
+jml_precheck (void)
+{
+  static int on = -1;
+  if (on < 0)
+    on = getenv ("MIGRATE_JML_PRECHECK") != NULL && atol (getenv ("MIGRATE_JML_PRECHECK")) == 1;
+  return on;
+}
 
 /* log integrand in y = (logit Theta, logit M_tot / (r mmax)), with
    Jacobians, the Theta prior and the uniform M priors */
@@ -607,8 +774,21 @@ jml_h (jml_ctx *c, const double *y)
     }
   if (v == -HUGE_VAL)
     return v;
-  return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc, I->gfix,
-                           I->gated ? I->dgate : HUGE_VAL);
+  const double lp = jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc, I->gfix,
+                                  I->gated ? I->dgate : HUGE_VAL, c->pre);
+  if (c->pre != NULL && jml_precheck ())
+    {   /* test only (MIGRATE_JML_PRECHECK=1): the precomputed clock against the direct one */
+      static long nchk = 0;
+      static double worst = 0.0;
+      const double lq = jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
+                                      I->gfix, I->gated ? I->dgate : HUGE_VAL, NULL);
+      const double dd = (lp == lq) ? 0.0 : (isfinite (lp) && isfinite (lq) ? fabs (lp - lq) : HUGE_VAL);
+      if (dd > worst)
+        worst = dd;
+      if (++nchk % 1000000 == 0 || dd > 1e-8)
+        fprintf (stderr, "JML_PRECHECK n=%ld diff %.3g (%.12g vs %.12g) worst %.3g\n", nchk, dd, lp, lq, worst);
+    }
+  return v + lp;
 }
 
 /* test switches: MIGRATE_JML_LAPCHECK=1 records, per dimension, the
@@ -673,7 +853,7 @@ jml_hg (jml_ctx *c, const double *y, long d)
     return -HUGE_VAL;
   /* g = 0 exactly: the plain density (the growth form divides by g) */
   return v + jml_pop_logp (c->spr, c->n, c->numpop, c->mu, c->inh, th, c->M, c->A, c->scale, c->lc,
-                           fabs (g) > 1e-12 ? g : 1e-12, I->gated ? I->dgate : HUGE_VAL);
+                           fabs (g) > 1e-12 ? g : 1e-12, I->gated ? I->dgate : HUGE_VAL, NULL);
 }
 
 /* Newton steps: at most 2 in any coordinate, the whole step scaled so that
@@ -1459,6 +1639,13 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
       myfree (c.spr);
       return v;
     }
+  /* fixed growth rate (shared growth, integrated outside) or a gate: the
+     clock's per-spell parts once (jml_grow_pre()) */
+  if (I->gfix != 0.0 || I->gated)
+    {
+      c.pre = (double *) mycalloc ((size_t) (JML_PREW * (n > 0 ? n : 1)), sizeof (double));
+      jml_grow_pre (c.spr, n, I->gfix, I->gated ? I->dgate : HUGE_VAL, c.pre);
+    }
   /* mode: Newton in y with central differences, from the warm start (or a
      coarse search the first time) */
   /* a warm start where the integrand is 0 or not a number (a gate moved
@@ -1636,6 +1823,8 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
     {
       myfree (c.M);
       myfree (c.spr);
+      if (c.pre != NULL)
+        myfree (c.pre);
       return -HUGE_VAL;
     }
   for (i = 0; i < JML_GH; i++)
@@ -1643,6 +1832,8 @@ jml_inner_log (const double *sp, long n, long numpop, long pop, double mu,
       sum += exp (vals[i * JML_GH + j] - mx);
   myfree (c.M);
   myfree (c.spr);
+  if (c.pre != NULL)
+    myfree (c.pre);
   {
     const double ld = log (L[0]) + (d == 2 ? log (L[3]) : 0.0);
     return jml_lapstat (d, mx + log (sum) + ld + 0.5 * (double) d * LOG2,

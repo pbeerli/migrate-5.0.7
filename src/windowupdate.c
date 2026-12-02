@@ -557,11 +557,95 @@ R_times_col (const sparse_R * R, const MYREAL * x, MYREAL * y)
     }
 }
 
+/* steps with mu dt above this use expQ_dense(): the split series costs
+   O(mu dt) and Mittag-Leffler genealogies have intervals of 1e5 time units */
+#define EXPQ_DENSE_LAM 2000.0
+
+/* P = exp(Q dt) (d x d, row-major) by scaling and squaring: the
+   uniformization series for dt / 2^s (mu dt / 2^s <= 30), squared s times */
+static void
+expQ_dense (const sparse_R * R, MYREAL dt, MYREAL * P)
+{
+  const long d = R->d;
+  MYREAL lam = R->mu * dt;
+  MYREAL *Rd = (MYREAL *) mycalloc (3 * d * d, sizeof (MYREAL));
+  MYREAL *A = Rd + d * d, *B = Rd + 2 * d * d, *t;
+  MYREAL w, cum;
+  long s = 0, n, i, j, k;
+  while (lam > 30.0)
+    {
+      lam *= 0.5;
+      s++;
+    }
+  for (i = 0; i < d; i++)
+    for (k = R->rp[i]; k < R->rp[i + 1]; k++)
+      Rd[i * d + R->ci[k]] = R->v[k];
+  w = EXP (-lam);
+  cum = w;
+  for (i = 0; i < d * d; i++)
+    {
+      A[i] = (i % (d + 1) == 0) ? 1.0 : 0.0;   /* R^0 */
+      P[i] = w * A[i];
+    }
+  for (n = 1; 1.0 - cum > 1e-15 && n < 10000; n++)
+    {
+      for (i = 0; i < d; i++)
+        for (j = 0; j < d; j++)
+          {
+            MYREAL sum = 0.0;
+            for (k = 0; k < d; k++)
+              sum += A[i * d + k] * Rd[k * d + j];
+            B[i * d + j] = sum;
+          }
+      t = A;
+      A = B;
+      B = t;
+      w *= lam / (MYREAL) n;
+      cum += w;
+      for (i = 0; i < d * d; i++)
+        P[i] += w * A[i];
+    }
+  for (; s > 0; s--)
+    {
+      for (i = 0; i < d; i++)
+        for (j = 0; j < d; j++)
+          {
+            MYREAL sum = 0.0;
+            for (k = 0; k < d; k++)
+              sum += P[i * d + k] * P[k * d + j];
+            B[i * d + j] = sum;
+          }
+      for (i = 0; i < d; i++)   /* P is row-stochastic: keep the rows at 1 */
+        {
+          MYREAL rs = 0.0;
+          for (j = 0; j < d; j++)
+            rs += B[i * d + j];
+          for (j = 0; j < d; j++)
+            P[i * d + j] = B[i * d + j] / rs;
+        }
+    }
+  myfree (Rd);
+}
+
+/* out = m P (row) or P m (column) */
+static void
+dense_apply (const MYREAL * P, long d, const MYREAL * m, MYREAL * out, boolean row)
+{
+  long i, k;
+  for (i = 0; i < d; i++)
+    {
+      MYREAL sum = 0.0;
+      for (k = 0; k < d; k++)
+        sum += row ? m[k] * P[k * d + i] : P[i * d + k] * m[k];
+      out[i] = sum;
+    }
+}
+
 /* out = m exp(Q dt) (row = TRUE) or exp(Q dt) m (row = FALSE) by the
    uniformization series, stopped when the remaining Poisson mass is below
    1e-15; long steps (mu dt > 30) are split so that exp(-mu dt) stays
-   representable. x and y are scratch vectors of length d; out may not
-   alias m. */
+   representable, very long ones (mu dt > EXPQ_DENSE_LAM) use expQ_dense().
+   x and y are scratch vectors of length d; out may not alias m. */
 static void
 expQ_apply (const sparse_R * R, const MYREAL * m, MYREAL dt, MYREAL * out,
             MYREAL * x, MYREAL * y, boolean row)
@@ -571,6 +655,14 @@ expQ_apply (const sparse_R * R, const MYREAL * m, MYREAL dt, MYREAL * out,
   const long nsplit = lam_all > 30.0 ? (long) ceil (lam_all / 30.0) : 1;
   const MYREAL lam = lam_all / (MYREAL) nsplit;
   long part, n, i;
+  if (lam_all > EXPQ_DENSE_LAM)
+    {
+      MYREAL *P = (MYREAL *) mycalloc (d * d, sizeof (MYREAL));
+      expQ_dense (R, dt, P);
+      dense_apply (P, d, m, out, row);
+      myfree (P);
+      return;
+    }
   for (i = 0; i < d; i++)
     out[i] = m[i];
   for (part = 0; part < nsplit; part++)
@@ -613,6 +705,15 @@ expQ_apply_rows (const sparse_R * R, const MYREAL * m, long nrow, MYREAL dt,
   const long nsplit = lam_all > 30.0 ? (long) ceil (lam_all / 30.0) : 1;
   const MYREAL lam = lam_all / (MYREAL) nsplit;
   long part, n, i, r;
+  if (lam_all > EXPQ_DENSE_LAM)
+    {
+      MYREAL *P = (MYREAL *) mycalloc (d * d, sizeof (MYREAL));
+      expQ_dense (R, dt, P);
+      for (r = 0; r < nrow; r++)
+        dense_apply (P, d, m + r * d, out + r * d, TRUE);
+      myfree (P);
+      return;
+    }
   memcpy (out, m, sizeof (MYREAL) * (size_t) nd);
   for (part = 0; part < nsplit; part++)
     {
