@@ -12,6 +12,12 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 2   Migrate 6.1.123 Marginal likelihoods of growth models with negative growth
+             rates in the prior were too high (0.6 per locus with the default
+             growth prior): such a genealogy prior has total mass below 1,
+             which TI, BTI, SS and HS assumed to be 1. The mass is now
+             estimated by prior simulation and included (not yet with
+             divergence, skyline segments or Mittag-Leffler: a warning).
 December 2   Migrate 6.1.122 BTI skipped the last 3% of its Bezier segment
              (loop overshoot) and was too high in every earlier version; fixed.
              The window move hung on Mittag-Leffler genealogies with very long

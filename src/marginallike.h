@@ -16,6 +16,7 @@ extern void      print_marginal_like(float *temp, long *z, world_fmt * world);
 extern void      print_marginal_like(char *temp, long *c, world_fmt * world);
 #endif
 extern double ss_locus_logml (world_fmt *world, long locus);
+extern double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, double *err);
 extern boolean ckpt_locus_skipped (option_fmt *options, long locus);
 extern void ckpt_write_locus (world_fmt *world, option_fmt *options, long locus);
 extern void ckpt_remove_all (option_fmt *options, long loci);
