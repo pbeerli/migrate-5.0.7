@@ -12,6 +12,8 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 2   Migrate 6.1.125 Growth prior mass also with skyline=PARAM segments
+             (multipliers from their prior, growth restarting at segment starts).
 December 2   Migrate 6.1.124 Growth prior mass (6.1.123) also with divergence: the prior
              simulation follows the split clock (normal, sharp or exponential),
              gated migration into daughters and tree order; 0 without
