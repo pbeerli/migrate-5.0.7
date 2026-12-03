@@ -513,7 +513,11 @@ void ckpt_restore (world_fmt *world, option_fmt *options)
   M = xNm / Theta), tips entering at their dates (find_tipdate()). A draw
   fails when the coalescence hazard still possible for the remaining
   lineages falls below 1e-12. Own random stream: the MCMC is unchanged.
-  Not simulated with divergence, skyline segments or Mittag-Leffler: 0 when
+  Splits: each lineage in a daughter population crosses into the parent at
+  its own time (Normal(D, S) truncated to (t, D max], or exponential with
+  mean D), routes into a daughter close at its D, D and S come from their
+  priors (tree order enforced). Not simulated with Weibull splits,
+  divergence-order=RANK, splitstd-cv, skyline segments or Mittag-Leffler: 0 when
   no root population of the split tree can have a negative growth rate
   (every lineage reaches one and then coalesces), NAN otherwise.
 ------------------------------------------------------------------------*/
@@ -562,63 +566,179 @@ static double gz_hazard (double d, double m, const double *a, const double *gg, 
   return h;
 }
 
+/* standard normal and exponential variates from the private stream */
+static double gz_norm (gz_rng *r)
+{
+  const double u1 = gz_unif (r), u2 = gz_unif (r);
+  return sqrt (-2.0 * log (u1)) * cos (6.283185307179586 * u2);
+}
+
+/* a standard normal above a (and at most b): plain rejection for a <= 0.5,
+   Robert's (1995) exponential proposal in the tail */
+static double gz_tnorm (gz_rng *r, double a, double b)
+{
+  long tries;
+  for (tries = 0; tries < 100000; tries++)
+    {
+      double z;
+      if (a <= 0.5)
+        z = gz_norm (r);
+      else
+        {
+          const double lam = 0.5 * (a + sqrt (a * a + 4.0));
+          z = a - log (gz_unif (r)) / lam;
+          if (gz_unif (r) > exp (-0.5 * (z - lam) * (z - lam)))
+            continue;
+        }
+      if (z > a && z <= b)
+        return z;
+    }
+  return a;
+}
+
+typedef struct {
+  long nl;          /* live lineages */
+  long *lpop;       /* their populations */
+  double *cross;    /* their split (crossing) times, HUGE_VAL when none */
+  long *k;          /* lineages per population */
+  long *split;      /* per population: the split that created it (it is the daughter), -1 */
+  double *gate;     /* per population: D of that split (migration into it closes), HUGE_VAL */
+} gz_ws;
+
+/* crossing time of a lineage in daughter population pop at time t: the
+   sampler's split clock (speciate.c): Normal(D, S) truncated to (t, D max],
+   or exponential with mean D */
+static double gz_cross (world_fmt *world, gz_rng *r, long pop, double t, const gz_ws *w)
+{
+  const long c = w->split[pop];
+  if (c < 0)
+    return HUGE_VAL;
+  const species_fmt *sp = &world->species_model[c];
+  const double D = world->param0[sp->paramindex_mu];
+  const double S = world->param0[sp->paramindex_sigma];
+  if (world->species_model_dist == EXP_DIST)
+    return t - D * log (gz_unif (r));
+  const double b1 = (sp->max > sp->min) ? sp->max : HUGE_VAL;
+  if (!(S > 0.0))
+    return D > t ? D : t;
+  const double z = gz_tnorm (r, (t - D) / S, isfinite (b1) ? (b1 - D) / S : HUGE_VAL);
+  return D + S * z;
+}
+
+static void gz_add (gz_ws *w, long pop, double cross)
+{
+  w->lpop[w->nl] = pop;
+  w->cross[w->nl] = cross;
+  w->nl++;
+  w->k[pop]++;
+}
+
+static void gz_remove (gz_ws *w, long i)
+{
+  w->k[w->lpop[i]]--;
+  w->nl--;
+  w->lpop[i] = w->lpop[w->nl];
+  w->cross[i] = w->cross[w->nl];
+}
+
+/* the i-th lineage (0-based) of population pop */
+static long gz_pick (const gz_ws *w, long pop, long i)
+{
+  long q;
+  for (q = 0; q < w->nl; q++)
+    if (w->lpop[q] == pop && i-- == 0)
+      return q;
+  return -1;
+}
+
+/* per-lineage migration rate out of pop (backward) at time t: routes into a
+   daughter population close at its D (species_mig_gate()) */
+static double gz_migrate_rate (world_fmt *world, long pop, double t, double mu_rate, const gz_ws *w)
+{
+  const MYREAL *geo = world->data->geo;
+  double m = 0.0;
+  long e, from, to;
+  for (e = world->mstart[pop]; e < world->mend[pop]; e++)
+    {
+      m2mm (e, world->numpop, &from, &to);
+      if (t < w->gate[from])
+        m += geo[e] * migration_M (world, e, pop) / mu_rate;
+    }
+  return m;
+}
+
 /* one genealogy from the prior at world->param0 / world->growth: TRUE when
-   it reaches its MRCA. tips: per population the sorted sampling times */
+   it reaches its MRCA. tdate: per population the sorted sampling times */
 static boolean gz_simulate (world_fmt *world, gz_rng *r, long *ntip, double **tdate,
-                            double theta_rate, double mu_rate, long *k, double *mig, long *capped)
+                            double theta_rate, double mu_rate, gz_ws *w, long *capped)
 {
   const long numpop = world->numpop;
   const MYREAL *geo = world->data->geo;
-  long pop, e, total = 0, pending = 0, events = 0;
+  const long nh = numpop;
+  long pop, e, pending = 0, events = 0;
   long *next = (long *) mycalloc ((size_t) numpop, sizeof (long));
   double t = 0.0;
-  const long nh = numpop < 64 ? numpop : 64;
-  boolean done = FALSE, ok = FALSE;
+  double a[64], gg[64], mig[64], rc[64];
+  boolean ok = FALSE;
+  w->nl = 0;
   for (pop = 0; pop < numpop; pop++)
     {
-      k[pop] = 0;
+      const long gw = (world->has_growth && world->options->growpops[pop] != 0) ? world->options->growpops[pop] - 1 : -1;
+      gg[pop] = gw >= 0 ? world->growth[gw] : 0.0;
+      w->k[pop] = 0;
       pending += ntip[pop];
-      while (next[pop] < ntip[pop] && tdate[pop][next[pop]] <= 0.0)
-        {
-          k[pop]++;
-          next[pop]++;
-          pending--;
-        }
-      total += k[pop];
-      /* per-lineage migration rate out of pop (backward), M / r */
-      mig[pop] = 0.0;
-      for (e = world->mstart[pop]; e < world->mend[pop]; e++)
-        mig[pop] += geo[e] * migration_M (world, e, pop) / mu_rate;
     }
-  while (!done)
+  for (pop = 0; pop < numpop; pop++)
+    while (next[pop] < ntip[pop] && tdate[pop][next[pop]] <= 0.0)
+      {
+        gz_add (w, pop, gz_cross (world, r, pop, 0.0, w));
+        next[pop]++;
+        pending--;
+      }
+  while (TRUE)
     {
+      if (w->nl <= 1 && pending == 0)
+        {
+          ok = TRUE;
+          break;
+        }
+      /* the next scheduled change: a sample, a crossing, a gate */
       double ts = HUGE_VAL;
-      long spop = -1;
+      long spop = -1, sline = -1, i;
+      char skind = 0;
       for (pop = 0; pop < numpop; pop++)
         if (next[pop] < ntip[pop] && tdate[pop][next[pop]] < ts)
           {
             ts = tdate[pop][next[pop]];
             spop = pop;
+            skind = 's';
           }
-      if (total <= 1 && pending == 0)
-        {
-          ok = TRUE;
-          break;
-        }
-      /* hazard H(d) = sum_i a_i (e^{g_i d} - 1) / g_i + m d */
-      double a[64], gg[64], m = 0.0, sup = 0.0;
+      for (i = 0; i < w->nl; i++)
+        if (w->cross[i] < ts)
+          {
+            ts = w->cross[i];
+            sline = i;
+            skind = 'c';
+          }
+      for (pop = 0; pop < numpop; pop++)
+        if (w->gate[pop] > t && w->gate[pop] < ts)
+          {
+            ts = w->gate[pop];
+            skind = 'g';
+          }
+      /* rates on [t, ts) */
+      double m = 0.0, sup = 0.0;
       boolean infinite = FALSE, now = FALSE;
       long nowpop = -1;
-      for (pop = 0; pop < numpop && pop < 64; pop++)
+      for (pop = 0; pop < numpop; pop++)
         {
           const double x = theta_rate * world->param0[pop];
-          const long gw = (world->has_growth && world->options->growpops[pop] != 0) ? world->options->growpops[pop] - 1 : -1;
-          gg[pop] = gw >= 0 ? world->growth[gw] : 0.0;
           a[pop] = 0.0;
-          m += k[pop] * mig[pop];
-          if (k[pop] < 2)
+          mig[pop] = w->k[pop] > 0 ? gz_migrate_rate (world, pop, t, mu_rate, w) : 0.0;
+          m += w->k[pop] * mig[pop];
+          if (w->k[pop] < 2)
             continue;
-          const double la = log ((double) (k[pop] * (k[pop] - 1)) / x) + gg[pop] * t;
+          const double la = log ((double) (w->k[pop] * (w->k[pop] - 1)) / x) + gg[pop] * t;
           if (la > 600.0)
             {
               now = TRUE;
@@ -632,30 +752,31 @@ static boolean gz_simulate (world_fmt *world, gz_rng *r, long *ntip, double **td
             sup += a[pop] / (-gg[pop]);
         }
       if (now)
-        {   /* a rate beyond e^600: that population coalesces at once */
-          k[nowpop]--;
-          total--;
+        {   /* a rate beyond e^600: two lineages of that population coalesce at once */
+          gz_remove (w, gz_pick (w, nowpop, 0));
+          gz_remove (w, gz_pick (w, nowpop, 0));
+          gz_add (w, nowpop, gz_cross (world, r, nowpop, t, w));
           continue;
         }
       if (m > 0.0)
         infinite = TRUE;
-      const double E = -log (gz_unif (r));
-      if (m > 0.0 && spop < 0)
-        {   /* failure bound: the coalescence hazard left for all lineages
-               in every population they can reach (all of them, here) */
+      if (!isfinite (ts) && m > 0.0)
+        {   /* every lineage in a population without a split ahead: fail when
+               the coalescence hazard left, for all lineages in every such
+               population, is negligible; a population with g >= 0 completes */
           boolean anygrow = FALSE;
           double bound = 0.0;
-          for (pop = 0; pop < numpop && pop < 64; pop++)
+          for (pop = 0; pop < numpop; pop++)
             {
+              if (w->split[pop] >= 0)
+                continue;
               const double x = theta_rate * world->param0[pop];
               if (gg[pop] >= 0.0)
                 {
-                  /* a population with g >= 0 the lineages can reach: P_c = 1
-                     unless no route leads there; checked as total > 1 runs on */
                   anygrow = TRUE;
                   break;
                 }
-              bound += (double) total * (total - 1) / x * exp (gg[pop] * t) / (-gg[pop]);
+              bound += (double) w->nl * (w->nl - 1) / x * exp (gg[pop] * t) / (-gg[pop]);
             }
           if (!anygrow && bound < 1e-12)
             break;
@@ -666,17 +787,25 @@ static boolean gz_simulate (world_fmt *world, gz_rng *r, long *ntip, double **td
           ok = TRUE;   /* counted as complete; reported */
           break;
         }
-      /* waiting time: solve H(d) = E on [0, ts - t] */
+      const double E = -log (gz_unif (r));
       const double dmax = ts - t;
       double lo = 0.0, hi;
       int it;
       if (isfinite (dmax) && gz_hazard (dmax, m, a, gg, nh) < E)
-        {   /* nothing before the next sample */
+        {   /* nothing before the scheduled change */
           t = ts;
-          k[spop]++;
-          total++;
-          next[spop]++;
-          pending--;
+          if (skind == 's')
+            {
+              gz_add (w, spop, gz_cross (world, r, spop, t, w));
+              next[spop]++;
+              pending--;
+            }
+          else if (skind == 'c')
+            {   /* the lineage moves into the parent population */
+              const long parent = world->species_model[w->split[w->lpop[sline]]].from;
+              gz_remove (w, sline);
+              gz_add (w, parent, gz_cross (world, r, parent, t, w));
+            }
           continue;
         }
       if (isfinite (dmax))
@@ -698,45 +827,56 @@ static boolean gz_simulate (world_fmt *world, gz_rng *r, long *ntip, double **td
             hi = mid;
         }
       t += hi;
-      /* which event: rates at t */
       double tot = m, u;
-      double rc[64];
-      for (pop = 0; pop < numpop && pop < 64; pop++)
+      for (pop = 0; pop < numpop; pop++)
         {
           rc[pop] = a[pop] > 0.0 ? a[pop] * exp (gg[pop] * hi) : 0.0;
           tot += rc[pop];
         }
       u = gz_unif (r) * tot;
-      for (pop = 0; pop < numpop && pop < 64; pop++)
+      for (pop = 0; pop < numpop; pop++)
         {
           if (u < rc[pop])
-            {
-              k[pop]--;
-              total--;
+            {   /* two random lineages of pop coalesce */
+              long kk, i1;
+              for (kk = 0; kk < 2; kk++)
+                {
+                  i1 = (long) (gz_unif (r) * w->k[pop]);
+                  if (i1 >= w->k[pop])
+                    i1 = w->k[pop] - 1;
+                  gz_remove (w, gz_pick (w, pop, i1));
+                }
+              gz_add (w, pop, gz_cross (world, r, pop, t, w));
               break;
             }
           u -= rc[pop];
         }
       if (pop < numpop)
         continue;
-      for (pop = 0; pop < numpop && pop < 64; pop++)
-        {   /* a migration out of pop along one of its routes */
-          const double rp = k[pop] * mig[pop];
-          if (u < rp && k[pop] > 0)
+      for (pop = 0; pop < numpop; pop++)
+        {   /* a migration out of pop along one of its open routes */
+          const double rp = w->k[pop] * mig[pop];
+          if (u < rp && w->k[pop] > 0)
             {
-              double v = u / k[pop];
+              double v = u / w->k[pop];
+              long qi = (long) (gz_unif (r) * w->k[pop]);
+              if (qi >= w->k[pop])
+                qi = w->k[pop] - 1;
+              const long q = gz_pick (w, pop, qi);
               for (e = world->mstart[pop]; e < world->mend[pop]; e++)
                 {
-                  const double w = geo[e] * migration_M (world, e, pop) / mu_rate;
-                  if (v < w)
+                  long from, to;
+                  m2mm (e, numpop, &from, &to);
+                  if (!(t - hi < w->gate[from]))
+                    continue;
+                  const double rr = geo[e] * migration_M (world, e, pop) / mu_rate;
+                  if (v < rr)
                     {
-                      long from, to;
-                      m2mm (e, numpop, &from, &to);
-                      k[pop]--;
-                      k[from]++;
+                      gz_remove (w, q);
+                      gz_add (w, from, gz_cross (world, r, from, t, w));
                       break;
                     }
-                  v -= w;
+                  v -= rr;
                 }
               break;
             }
@@ -766,7 +906,14 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
             || (world->bayes->maxparam[p] <= world->bayes->minparam[p] && world->growth[world->options->growpops[pop] - 1] < 0.0))
           negpop[pop] = neg = TRUE;
       }
-  if (neg && (world->has_speciation || world->has_mlalpha || world->options->skyline_param || numpop > 64))
+  /* splits are simulated with the normal (sharp: S -> 0) and exponential
+     split clocks, tree order or none, S as its own parameter; Weibull,
+     divergence-order=RANK and splitstd-cv are not */
+  const boolean split_ok = !world->has_speciation
+    || ((world->species_model_dist == NORMAL_DIST || world->species_model_dist == NORMALSHORTCUT_DIST
+         || world->species_model_dist == EXP_DIST)
+        && world->options->divergence_order != DIVORDER_RANK && !world->options->splitstd_cv);
+  if (neg && (!split_ok || world->has_mlalpha || world->options->skyline_param || numpop > 64))
     {   /* not simulated; but every lineage ends in a root population of the
            split tree (a population that never splits off another): when no
            root can have a negative growth rate, every genealogy completes */
@@ -819,8 +966,19 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
   double *gsave = (double *) mycalloc ((size_t) (world->grownum + 1), sizeof (double));
   memcpy (save, world->param0, sizeof (double) * (size_t) np);
   memcpy (gsave, world->growth, sizeof (double) * (size_t) world->grownum);
-  long *k = (long *) mycalloc ((size_t) numpop, sizeof (long));
-  double *mig = (double *) mycalloc ((size_t) numpop, sizeof (double));
+  long ntot = 0;
+  for (pop = 0; pop < numpop; pop++)
+    ntot += ntip[pop];
+  gz_ws w;
+  w.lpop = (long *) mycalloc ((size_t) (ntot + 2), sizeof (long));
+  w.cross = (double *) mycalloc ((size_t) (ntot + 2), sizeof (double));
+  w.k = (long *) mycalloc ((size_t) numpop, sizeof (long));
+  w.split = (long *) mycalloc ((size_t) numpop, sizeof (long));
+  w.gate = (double *) mycalloc ((size_t) numpop, sizeof (double));
+  for (pop = 0; pop < numpop; pop++)
+    w.split[pop] = -1;
+  for (j = 0; world->has_speciation && j < world->species_model_size; j++)
+    w.split[world->species_model[j].to] = j;
   double *lw = (double *) mycalloc ((size_t) GZ_DRAWS, sizeof (double));
   char *okv = (char *) mycalloc ((size_t) GZ_DRAWS, sizeof (char));
   gz_rng r;
@@ -831,8 +989,14 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
       double logw = 0.0;
       long q;
       memcpy (world->param0, save, sizeof (double) * (size_t) np);
-      for (p = 0; p < world->numpop2; p++)
+      for (p = 0; p < npx; p++)
         {
+          boolean use = p < world->numpop2;   /* Theta, M, and the split D and S */
+          for (j = 0; !use && world->has_speciation && j < world->species_model_size; j++)
+            if (p == world->species_model[j].paramindex_mu || p == world->species_model[j].paramindex_sigma)
+              use = TRUE;
+          if (!use)
+            continue;
           if (shortcut (p, world, &q))
             {
               if (q >= 0 && q < p)
@@ -855,8 +1019,20 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
           if (world->bayes->maxparam[pp] > world->bayes->minparam[pp])
             world->growth[j] = gz_draw (world, pp, &r, &logw);
         }
+      for (pop = 0; pop < numpop; pop++)
+        w.gate[pop] = w.split[pop] >= 0 ? world->param0[world->species_model[w.split[pop]].paramindex_mu] : HUGE_VAL;
+      if (world->has_speciation && world->options->divergence_order == DIVORDER_TREE)
+        {   /* a split is younger than the split that created its ancestor */
+          long c2, c3;
+          for (c2 = 0; c2 < world->species_model_size; c2++)
+            for (c3 = 0; c3 < world->species_model_size; c3++)
+              if (c3 != c2 && world->species_model[c3].to == world->species_model[c2].from
+                  && world->param0[world->species_model[c2].paramindex_mu]
+                     > world->param0[world->species_model[c3].paramindex_mu])
+                logw = -HUGE_VAL;
+        }
       lw[d] = logw;
-      okv[d] = gz_simulate (world, &r, ntip, tdate, theta_rate, mu_rate, k, mig, &capped) ? 1 : 0;
+      okv[d] = isfinite (logw) && gz_simulate (world, &r, ntip, tdate, theta_rate, mu_rate, &w, &capped) ? 1 : 0;
     }
   memcpy (world->param0, save, sizeof (double) * (size_t) np);
   memcpy (world->growth, gsave, sizeof (double) * (size_t) world->grownum);
@@ -867,15 +1043,15 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
       mx = lw[d];
   for (d = 0; d < GZ_DRAWS; d++)
     {
-      const double w = exp (lw[d] - mx);
-      sw += w;
-      swo += w * okv[d];
+      const double wd = exp (lw[d] - mx);
+      sw += wd;
+      swo += wd * okv[d];
     }
   const double Z = swo / sw;
   for (d = 0; d < GZ_DRAWS; d++)
     {
-      const double w = exp (lw[d] - mx) / sw;
-      v += w * w * (okv[d] - Z) * (okv[d] - Z);
+      const double wd = exp (lw[d] - mx) / sw;
+      v += wd * wd * (okv[d] - Z) * (okv[d] - Z);
     }
   *err = Z > 0.0 ? sqrt (v) / Z : HUGE_VAL;
   if (capped > 0)
@@ -887,8 +1063,11 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
   myfree (ntip);
   myfree (save);
   myfree (gsave);
-  myfree (k);
-  myfree (mig);
+  myfree (w.lpop);
+  myfree (w.cross);
+  myfree (w.k);
+  myfree (w.split);
+  myfree (w.gate);
   myfree (lw);
   myfree (okv);
   return Z > 0.0 ? log (Z) : -HUGE_VAL;

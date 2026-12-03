@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.123
+# Migrate 6.1.124
 
 Released December 2026
 
