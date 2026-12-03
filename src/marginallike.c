@@ -513,7 +513,9 @@ void ckpt_restore (world_fmt *world, option_fmt *options)
   M = xNm / Theta), tips entering at their dates (find_tipdate()). A draw
   fails when the coalescence hazard still possible for the remaining
   lineages falls below 1e-12. Own random stream: the MCMC is unchanged.
-  Not for divergence, skyline segments or Mittag-Leffler (NAN).
+  Not simulated with divergence, skyline segments or Mittag-Leffler: 0 when
+  no root population of the split tree can have a negative growth rate
+  (every lineage reaches one and then coalesces), NAN otherwise.
 ------------------------------------------------------------------------*/
 #define GZ_DRAWS 20000
 #define GZ_MAXEVENTS 2000000L
@@ -755,18 +757,35 @@ double growth_prior_logmass (world_fmt *world, option_fmt *options, long locus, 
   *err = 0.0;
   if (!world->has_growth)
     return 0.0;
+  boolean *negpop = (boolean *) mycalloc ((size_t) numpop, sizeof (boolean));
   for (pop = 0; pop < numpop; pop++)
     if (world->options->growpops[pop] != 0)
       {
         p = npx + pop;
         if (world->bayes->minparam[p] < 0.0
             || (world->bayes->maxparam[p] <= world->bayes->minparam[p] && world->growth[world->options->growpops[pop] - 1] < 0.0))
-          neg = TRUE;
+          negpop[pop] = neg = TRUE;
       }
+  if (neg && (world->has_speciation || world->has_mlalpha || world->options->skyline_param || numpop > 64))
+    {   /* not simulated; but every lineage ends in a root population of the
+           split tree (a population that never splits off another): when no
+           root can have a negative growth rate, every genealogy completes */
+      boolean rootneg = FALSE;
+      for (pop = 0; pop < numpop; pop++)
+        {
+          boolean child = FALSE;
+          for (j = 0; world->has_speciation && j < world->species_model_size; j++)
+            if (world->species_model[j].to == pop)
+              child = TRUE;
+          if (!child && negpop[pop])
+            rootneg = TRUE;
+        }
+      myfree (negpop);
+      return rootneg ? NAN : 0.0;
+    }
+  myfree (negpop);
   if (!neg)
     return 0.0;
-  if (world->has_speciation || world->has_mlalpha || world->options->skyline_param || numpop > 64)
-    return NAN;
   const double mu_rate = world->options->mu_rates[locus];
   const double theta_rate = mu_rate * world->options->inheritance_scalars[locus];
   const long genomes = number_genomes (world->options->datatype);
