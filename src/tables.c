@@ -89,6 +89,30 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
       fprintf(file,"      tests a bias of a few log units remained; for close model comparisons use\n");
       fprintf(file,"      static heating, e.g. heating=YES:1:{1.0,1.5,3.0,1000000.0}\n\n");
     }
+  /* growth with negative rates: the genealogy prior has mass Z_l(0) < 1
+     (growth_prior_logmass()); TI, BTI, SS and HS assume 1 and get log Z_l(0) */
+  double *gz = NULL, gzsum = 0.0, gzerr = 0.0;
+  boolean gz_na = FALSE;
+  if (options->heating && world->has_growth)
+    {
+      gz = (double *) mycalloc ((size_t) world->loci, sizeof (double));
+      for (locus = 0; locus < world->loci; locus++)
+	{
+	  double e;
+	  if (world->data->skiploci[locus])
+	    continue;
+	  gz[locus] = growth_prior_logmass (world, options, locus, &e);
+	  if (isnan (gz[locus]))
+	    {
+	      gz_na = TRUE;
+	      gz[locus] = 0.0;
+	      continue;
+	    }
+	  gzsum += locusweight[locus] * gz[locus];
+	  gzerr += locusweight[locus] * e * e;   /* independent draws per locus */
+	  hsum += locusweight[locus] * gz[locus];
+	}
+    }
   if(options->heating)
     {
       pdf_bayes_factor_header(world,options);
@@ -184,12 +208,17 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
 	  }
 	  /* stepping stones (Xie et al. 2011), see ss_locus_logml() */
 	  sratio = locusweight[locus] * ss_locus_logml (world, locus);
+	  if (gz != NULL)
+	    {   /* prior mass of the genealogy prior with growth */
+	      lsum += locusweight[locus] * gz[locus];
+	      sratio += locusweight[locus] * gz[locus];
+	    }
 	  if (options->adaptiveheat != NOTADAPTIVE)
 	    sratio = NAN;   /* stepping stones need fixed temperatures */
 
 	  /* the per-locus harmonic mean (this column used to print a raw
 	     single-chain value under the HS label) */
-	  const MYREAL hs = world->hmscale[locus] - log (world->hm[locus]);
+	  const MYREAL hs = world->hmscale[locus] - log (world->hm[locus]) + (gz != NULL ? gz[locus] : 0.0);
 	  if (options->tersepdf)
 	    {
 	      if (min_bf > (lsum - lsum0+approxlsum))
@@ -271,11 +300,26 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
 	      pdf_bayes_factor_rawscores(-2L, bfsum + dj, bfsum2 + dj, sallratio + dj, hsum + dj);
 	    }
 	}
+    if (gz != NULL && (gzsum < 0.0 || gz_na))
+      {
+        if (gzsum < 0.0)
+  	fprintf(file,"[Growth: with negative growth rates in the prior a genealogy may never reach\n"
+  		" its MRCA, and the genealogy prior has a total mass below 1. All values include\n"
+  		" the log of that mass, %.2f in total (%.3f per locus, Monte Carlo error %.2f).]\n",
+  		gzsum, gzsum / (double) world->loci, sqrt (gzerr));
+        if (gz_na)
+  	fprintf(file,"[Growth: the growth prior allows negative rates, so the genealogy prior has a\n"
+  		" total mass below 1, which these marginal likelihoods do not include for this\n"
+  		" model (divergence, skyline segments or Mittag-Leffler): they are too high, by\n"
+  		" about 0.6 per locus with a growth prior from -1000 to 1000. For model comparison\n"
+  		" use a growth prior with a lower bound of 0.]\n");
+      }
     }
   else   // -----------------------------------------not heating
     {
       fprintf(file,"No model selection evaluation is possible without heating\n");
     }
+  myfree (gz);
   fprintf(file,"\n\n(1a) TI: Thermodynamic integration: log(Prob(D|Model)): Good approximation with many temperatures\n");
   fprintf(file,"(1b) BTI: Bezier-approximated Thermodynamic integration: when using few temperatures USE THIS!\n");
   fprintf(file,"(2)  SS: Steppingstone Sampling (Xie et al. 2011)\n");
