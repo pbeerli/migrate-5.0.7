@@ -13,6 +13,8 @@
   weight about (1 - alpha) u^-alpha takes over from exp(-u); in b it is
   smooth), with cubic splines in log u and four-point Lagrange
   interpolation in b. Above JML_AONE alpha is 1 (exponential).
+  Table entries come from the power series (small u) or the asymptotic
+  series (large u) where those are exact, otherwise from the integral.
 
   Spells and the normalizer: docs/joint_mlalpha_design.md, sections 6-7.
   A population's spells depend on its free immigration rates M_j only
@@ -156,6 +158,72 @@ jml_direct (double lu, double e, int dens)
   return log (v);
 }
 
+/* 1 / Gamma(n + d) for an integer n and a small d >= 0 (or n + d > 0);
+   n and d apart so that sin(pi x) keeps the digits of d near a pole */
+static double
+jml_rgamma (double n, double d)
+{
+  const double x = n + d;
+  if (x > 0.0)
+    return exp (-lgamma (x));
+  if (d == 0.0)
+    return 0.0;
+  return (fmod (-n, 2.0) == 0.0 ? 1.0 : -1.0) * sin (PI * d) * exp (lgamma (1.0 - x)) / PI;
+}
+
+/* log S (dens 0) or log f (dens 1) by series where they are exact to
+   ~1e-15; returns 0 and leaves *out alone where the integral is needed.
+   Small z = u^alpha: E_{a,b}(-z) = sum_k (-z)^k / Gamma(a k + b), b = 1 (S)
+   or b = a (f, times u^(a-1)). Large u: the asymptotic series
+   E_{a,b}(-z) ~ sum_k>=1 (-1)^(k+1) z^-k / Gamma(b - a k), used only when its
+   smallest term and the exp(-u) part it misses are below 1e-16 of the sum. */
+static int
+jml_series (double lu, double e, int dens, double *out)
+{
+  const double a = 1.0 - e, b = dens ? a : 1.0;
+  const double lz = a * lu, z = exp (lz);
+  long k;
+  if (z <= 0.5)
+    {
+      double sum = 0.0, t;   /* sum of the terms k >= 1, relative to the first */
+      const double l0 = -lgamma (b);
+      for (k = 1; k < 2000; k++)
+        {
+          t = exp ((double) k * lz - lgamma (a * (double) k + b) - l0);
+          sum += (k & 1) ? -t : t;
+          if (t < 1e-18)
+            break;
+        }
+      if (k >= 2000)
+        return 0;
+      *out = l0 + log1p (sum) + (dens ? (a - 1.0) * lu : 0.0);
+      return 1;
+    }
+  if (lu > 2.0)
+    {
+      double sum = 0.0, t, prev = HUGE_VAL;
+      const double u = exp (lu);
+      for (k = 1; k < 400; k++)
+        {
+          /* b - a k = (1 - k) + d, d = e k (S) or e (k - 1) (f, b = a) */
+          const double r = jml_rgamma (1.0 - (double) k, e * (double) (dens ? k - 1 : k));
+          t = exp (-(double) k * lz) * r;
+          if (fabs (t) > prev && fabs (t) > 0.0)
+            return 0;   /* terms grow before they are small enough */
+          sum += (k & 1) ? t : -t;
+          if (r != 0.0)
+            prev = fabs (t);
+          if (fabs (t) < 1e-17 * fabs (sum) && k > 2)
+            break;
+        }
+      if (k >= 400 || sum <= 0.0 || 10.0 * exp (-u) > 1e-16 * sum)
+        return 0;
+      *out = log (sum) + (dens ? (a - 1.0) * lu : 0.0);
+      return 1;
+    }
+  return 0;
+}
+
 /* natural cubic spline second derivatives of y on the uniform log u grid */
 static void
 jml_spline (const double *y, double *y2)
@@ -208,8 +276,12 @@ jml_table_init (double amin, double amax)
       for (j = 0; j < JML_NLU; j++)
         {
           const double lu = JML_LU0 + JML_LUH * (double) j;
-          T.S[r * JML_NLU + j] = jml_direct (lu, e, 0);
-          T.F[r * JML_NLU + j] = jml_direct (lu, e, 1);
+          /* series where they are exact, the integral in between
+             (7.0.149: 1 in 10 points integrated, 9x faster) */
+          if (!jml_series (lu, e, 0, &T.S[r * JML_NLU + j]))
+            T.S[r * JML_NLU + j] = jml_direct (lu, e, 0);
+          if (!jml_series (lu, e, 1, &T.F[r * JML_NLU + j]))
+            T.F[r * JML_NLU + j] = jml_direct (lu, e, 1);
         }
       jml_spline (T.S + r * JML_NLU, T.S2 + r * JML_NLU);
       jml_spline (T.F + r * JML_NLU, T.F2 + r * JML_NLU);
