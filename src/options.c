@@ -6146,6 +6146,27 @@ check_mutation_estimate_dates (world_fmt * world, option_fmt * options, data_fmt
                      "posterior of the rate with its prior before using it", expected);
 }
 
+/// Rejects a parmfile that sets skyline= without also setting
+/// mig-histogram= (mighist). The skyline output path dereferences
+/// world->mighistloci[locus].eventbins, which is only allocated when the
+/// migration histogram is enabled, so skyline= on its own crashed at the
+/// end of the run, after the full run time had been spent. Ported from the
+/// Migrate 7 tree (validate_skyline_prerequisites, options.c). Checked
+/// after the whole parmfile is read, since skyline= may appear before
+/// mig-histogram= in it.
+void
+validate_skyline_prerequisites (option_fmt * options)
+{
+  if (options->skyline && !options->mighist)
+    {
+      usererror ("parmfile requests skyline=%s but mig-histogram= was not "
+                 "also enabled: skyline requires migration-event histogram "
+                 "data to be collected first (set mig-histogram=ALL:binsize:file "
+                 "or mig-histogram=YES:binsize:file alongside skyline=)\n",
+                 options->skyline_param ? "PARAM" : "YES");
+    }
+}
+
 /// rates=N with prob-rates=laguerre:ALPHA -> N gamma rate categories
 /// (Gauss-Laguerre, as the menu's "Regional rates" entry); called once after
 /// the parmfile is read, before the options go to the MPI workers (they get

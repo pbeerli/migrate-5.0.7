@@ -521,6 +521,7 @@ main (int argc, char **argv)
 #endif
 	read_options_master (options);
 	resolve_gamma_rate_categories (options);
+	validate_skyline_prerequisites (options);
 	options->menu = set_usemenu(usemenu, options->menu);
 	print_menu_title (stdout, options, EARTH);
 	get_menu (options, EARTH, data);

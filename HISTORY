@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 4   Migrate 6.1.126 skyline= without mig-histogram= is now rejected when the
+             parmfile is read, instead of crashing at the end of the run (ported from
+             Migrate 7); skyline density uses an exponential clock without the log/exp
+             round trip; Mittag-Leffler joint table from power and asymptotic series
+             where they are exact, integral in between (9x faster build).
 December 2   Migrate 6.1.125 Growth prior mass also with skyline=PARAM segments
              (multipliers from their prior, growth restarting at segment starts).
 December 2   Migrate 6.1.124 Growth prior mass (6.1.123) also with divergence: the prior
