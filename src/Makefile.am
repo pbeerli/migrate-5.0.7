@@ -1,4 +1,10 @@
-bin_PROGRAMS = migrate-n migrate-n-mpi
+# migrate-n-mpi only when configure found a working MPI compiler: building it
+# unconditionally made `make` fail at the link step on every machine without
+# MPI, after compiling the whole program twice.
+bin_PROGRAMS = migrate-n
+if HAVE_MPI
+bin_PROGRAMS += migrate-n-mpi
+endif
 
 # Set CFLAGS conditionally for debug
 if DEBUG_MODE
@@ -75,15 +81,17 @@ migrate_n_CFLAGS = $(AM_CFLAGS)
 migrate_n_LDADD = $(COMMON_LDADD)
 
 # migrate-n-mpi (parallel)
+if HAVE_MPI
 migrate_n_mpi_SOURCES = $(COMMON_SOURCES)
 migrate_n_mpi_CPPFLAGS = $(COMMON_CPPFLAGS) $(MPICFLAGS) \
   -DMPI -DSLOWNET -DNEWREPLICANT -DMPIREPLICANT -DMPIDATAONDEMAND -DIPROBE
 migrate_n_mpi_CFLAGS = $(AM_CFLAGS)
 migrate_n_mpi_LDADD = $(COMMON_LDADD) $(MPILIBS)
 migrate_n_mpi_CC = $(MPICC)
+migrate_n_mpi_LDADD += $(MATHLIBS)
+endif
 
 migrate_n_LDADD += $(MATHLIBS)
-migrate_n_mpi_LDADD += $(MATHLIBS)
 
 # Trigger build of bundled sources
 BUILT_SOURCES = \

@@ -12,6 +12,13 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 4   Migrate 6.1.127 Build fixes (ported from 7.0.150): zlib is found without
+             pkg-config (macOS has zlib but no zlib.pc, so configure used to drop
+             compressed-file support silently, or fail outright where pkg-config's m4
+             macros were missing); migrate-n-mpi is built only when a working MPI
+             compiler is found, instead of always and then failing at the link step;
+             configure prints a summary of what it decided. README has a rewritten
+             installation section with a build-failure guide. [reported on a fresh M1 Mac]
 December 4   Migrate 6.1.126 skyline= without mig-histogram= is now rejected when the
              parmfile is read, instead of crashing at the end of the run (ported from
              Migrate 7); skyline density uses an exponential clock without the log/exp

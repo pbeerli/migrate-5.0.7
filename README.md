@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.125
+# Migrate 6.1.127
 
 Released December 2026
 
@@ -17,7 +17,8 @@ options and models; bug fixes are applied to both.
 
 Content
 -------
-- Quick installation (source code)
+- Installation (source code)
+- When the build fails
 - Data types
 - Models and analyses
 - Output files
@@ -29,39 +30,135 @@ Content
 - License
 
 
-Quick installation (source code)
---------------------------------
-Requirements: a C compiler, autoconf, automake and pkg-config; optional
-OpenMPI (for migrate-n-mpi). zlib is bundled and used when no system version
-is found. libharu (PDF output) is bundled as the copy kept in libharu-pdfua
+Installation (source code)
+--------------------------
+
+### What you need
+
+| | | |
+| --- | --- | --- |
+| C compiler | required | gcc or clang; on macOS run `xcode-select --install` once |
+| zlib | required | already present on Linux and macOS; see below if configure cannot find it |
+| make | required | |
+| autoconf, automake | for a git clone | not needed from a release tarball |
+| MPI (Open MPI or MPICH) | optional | only for `migrate-n-mpi` |
+| pkg-config | optional | makes finding zlib and a system libharu easier; nothing fails without it |
+
+libharu, SFMT and zlib's upstream source are all in `lib/`, and there are no
+git submodules: a plain `git clone` gives a complete, buildable tree.
+libharu is built from `lib/haru`, the copy kept in libharu-pdfua
 (https://github.com/pbeerli/libharu-pdfua), which fixes the Unicode mapping
-that the tagged (PDF/UA-1) reports need; ./configure --with-system-libhpdf
+the tagged (PDF/UA-1) reports need; `./configure --with-system-libhpdf`
 links a system libharu instead, after checking that it has this fix.
+`lib/zlib` is upstream zlib kept for reference only — **the build does not
+compile it**, so it uses the zlib your system provides.
+
+Linux and macOS are supported. On Windows, build and run under WSL, Cygwin
+or MSYS2 with the same instructions; there is no native Windows build.
+
+### Building
 
     git clone https://github.com/pbeerli/migrate-5.0.7.git
     cd migrate-5.0.7
     autoreconf -i
-    ./configure            # or ./configure --enable-debug
+    ./configure
     make
 
-This creates src/migrate-n and, when mpicc is found, src/migrate-n-mpi.
+From a release tarball, skip `autoreconf -i` — `configure` is already there.
 
-Installing the build tools:
+`configure` ends with a summary. Read it; it is the quickest way to see what
+you are actually about to build:
 
-    sudo apt-get install autoconf automake pkg-config   # Ubuntu/Debian
-    brew install autoconf automake pkg-config           # macOS (Homebrew)
+      migrate 6.1.127 is configured:
 
-To put the binaries on your search path:
+        C compiler .............. gcc -O3 -DNDEBUG
+        install prefix .......... /usr/local
+        zlib .................... yes (-lz)
+        libharu (PDF report) .... bundled lib/haru
+        migrate-n-mpi ........... yes (mpicc)
 
-    sudo make install          # into /usr/local/bin
+      Now run: make
+
+`make` then creates `src/migrate-n`, and `src/migrate-n-mpi` as well when the
+summary says so. You can run both straight out of `src/`; installing is
+optional:
+
+    sudo make install                      # into /usr/local/bin
 
 or, without administrator rights:
 
-    ./configure --prefix=$HOME
-    make
-    make install               # into $HOME/bin; make sure it is on your PATH
+    ./configure --prefix=$HOME && make && make install    # into $HOME/bin
 
-If the build fails, please contact me (see below).
+### Useful configure options
+
+| Option | Effect |
+| --- | --- |
+| `--prefix=DIR` | install under DIR instead of /usr/local |
+| `--disable-mpi` | do not build `migrate-n-mpi` even if an MPI compiler is present |
+| `MPICC=/path/to/mpicc` | use a particular MPI wrapper (clusters usually need this) |
+| `--without-zlib` | build without zlib; gzipped files can then not be read or written |
+| `--enable-debug` | `-g -Wall -DDEBUG` and AddressSanitizer instead of `-O3` |
+| `--with-system-libhpdf` | link a system libharu instead of the bundled one, after checking it has the /ToUnicode fix |
+
+MPI is optional and detected, not assumed. If no MPI compiler is found,
+`configure` says `migrate-n-mpi ... no` and `make` builds the serial program
+only. On a cluster, name the cluster's wrapper explicitly:
+
+    ./configure MPICC=/opt/openmpi/bin/mpicc
+
+
+When the build fails
+--------------------
+
+**`configure: error: zlib was not found`** — install the development package:
+`sudo apt-get install zlib1g-dev` (Ubuntu/Debian), `sudo dnf install
+zlib-devel` (Fedora/RHEL), or on macOS `xcode-select --install`, which puts
+zlib in the SDK. Having `lib/zlib` in the source tree does not help: that is
+upstream source kept for reference and is never compiled. If you genuinely
+have no zlib, `./configure --without-zlib` builds without it.
+
+**`PKG_CHECK_MODULES: command not found`, or `autoreconf` warning `macro
+'PKG_CHECK_MODULES' not found in library`** — pkg-config's m4 macros are not
+installed. Since 6.1.127 this is survivable: configure falls back to a direct
+check for `zlib.h` and `-lz`. On an older version, install pkg-config
+(`brew install pkg-config`, `sudo apt-get install pkg-config`) and run
+`autoreconf -i` again.
+
+**`mpicc: command not found` during `make`** — versions before 6.1.127 always
+tried to build `migrate-n-mpi` and failed at the link step on machines
+without MPI. Either install MPI, or use `./configure --disable-mpi`, or
+upgrade.
+
+**macOS: `zlib.h` or `stdio.h` not found, or no compiler at all** — the
+Command Line Tools are missing or stale:
+
+    xcode-select --install
+    sudo xcode-select --reset        # if they are installed but not found
+
+**macOS with Homebrew: configure finds nothing even though you installed it**
+— Homebrew on Apple Silicon lives in `/opt/homebrew`, which is not on a
+default `PATH` for non-login shells, and its zlib is keg-only. If you want
+pkg-config to see it:
+
+    export PATH=/opt/homebrew/bin:$PATH
+    export PKG_CONFIG_PATH=/opt/homebrew/opt/zlib/lib/pkgconfig
+
+This is rarely needed — the SDK's own zlib is found without it.
+
+**Cluster: `configure` finds the wrong MPI, or `mpicc` itself fails to run**
+— MPI wrappers often need their own library path. Check first that the
+wrapper works at all (`mpicc --version`); if it reports a missing shared
+library, add that library directory to `LD_LIBRARY_PATH`. On FSU's RCC
+cluster, for example, Open MPI 4.1.6 needs both its own `lib64` and
+`/opt/rcc/gnu-13.2.0/lib64` (for `libhwloc`) before `mpicc` will run, and
+before configure can detect MPI.
+
+**A stale build directory** — `make distclean` and starting over fixes most
+confusing states. After changing `configure.ac` or a `Makefile.am`, re-run
+`autoreconf -i`.
+
+If none of this helps, send me the output of `./configure` together with
+your operating system and compiler version; see Contact below.
 
 
 Data types
