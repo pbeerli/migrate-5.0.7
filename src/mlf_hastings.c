@@ -704,6 +704,23 @@ double mlh_gstart(world_fmt *world, long pop, long seg)
 /* log rescaled time of pop's clock with kp lineages from a to b; the rate
    changes at skyline=PARAM segment boundaries (the clock does not restart
    there) and, with growth, continuously */
+static double mlh_u_lin(world_fmt *world, long pop, long kp, double a, double b)
+{   /* u = sum (A + B)(y - x) over the segments, no growth and no gates */
+  long s = mlh_seg(world, a);
+  const long s0 = s, last = mlh_seg(world, b);
+  double ul = 0.0;
+  for (; s <= last; s++)
+    {
+      const double x = (s == s0) ? a : world->times[s];
+      const double y = (s == last) ? b : world->times[s + 1];
+      const double A = (kp > 1) ? kp * (kp - 1) * mlh_pairrate_s(world, pop, s) / 2.0 : 0.0;
+      const double B = (kp > 0) ? kp * mlh_migtotal_s(world, pop, s) : 0.0;
+      if (y > x && A + B > 0.0)
+        ul += (A + B) * (y - x);
+    }
+  return ul;
+}
+
 static double mlh_lu_spell(world_fmt *world, long pop, long kp, double a, double b)
 {
   const double alpha = mlh_alpha(world, pop);
@@ -714,17 +731,7 @@ static double mlh_lu_spell(world_fmt *world, long pop, long kp, double a, double
   if (g == 0.0 && !gated && (alpha >= 1.0 || world->options->mlscale == ML_SCALE_INVARIANT))
     {   /* no growth: u = sum (A + B)(y - x) cannot overflow; summed directly
            (6.1.122: the log-space sum of 6.1.119 made skyline runs ~45% slower) */
-      const long s0 = s;
-      double ul = 0.0;
-      for (; s <= last; s++)
-        {
-          const double x = (s == s0) ? a : world->times[s];
-          const double y = (s == last) ? b : world->times[s + 1];
-          const double A = (kp > 1) ? kp * (kp - 1) * mlh_pairrate_s(world, pop, s) / 2.0 : 0.0;
-          const double B = (kp > 0) ? kp * mlh_migtotal_s(world, pop, s) : 0.0;
-          if (y > x && A + B > 0.0)
-            ul += (A + B) * (y - x);
-        }
+      const double ul = mlh_u_lin(world, pop, kp, a, b);
       return ul > 0.0 ? log(ul) : -HUGE_VAL;
     }
   for (; s <= last; s++)
@@ -766,6 +773,15 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
           x = e->below;
           alpha = mlh_alpha(world, x);
           g = mlh_growth(world, x);
+          if (alpha >= 1.0 && g == 0.0 && !gated)
+            {   /* exponential clock: log f = log rate - u, no logs of u
+                   (7.0.149: 7.0.145 took exp(log u) here) */
+              const double r = (e->type == 'c') ? mlh_pairrate_s(world, x, s)
+                : mlh_migrate_s(world, e->above, x, s);
+              logp += (r > 0.0) ? log(r) - mlh_u_lin(world, x, kb[x], a[x], e->age) : MLH_LOG0;
+              a[x] = e->age;
+              goto censor;
+            }
           A = (kb[x] > 1) ? kb[x] * (kb[x] - 1) * mlh_pairrate_s(world, x, s) / 2.0 : 0.0;
           if (gated)
             {
@@ -784,13 +800,19 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
                          mlh_lograte(world, lle, alpha), alpha) - lle + lrate;
           a[x] = e->age;
         }
+    censor:
       for (pop = 0; pop < numpop; pop++)
         {
           if (pop == x || (ka != NULL && ka[pop] == kb[pop]) || (ka == NULL && kb[pop] == 0))
             continue;
           if (ka != NULL)   /* censored */
-            logp += mlh_logS_u(mlh_lu_spell(world, pop, kb[pop], a[pop], e->age),
-                               mlh_alpha(world, pop));
+            {
+              const double alpha = mlh_alpha(world, pop);
+              if (alpha >= 1.0 && !gated && mlh_growth(world, pop) == 0.0)
+                logp -= mlh_u_lin(world, pop, kb[pop], a[pop], e->age);
+              else
+                logp += mlh_logS_u(mlh_lu_spell(world, pop, kb[pop], a[pop], e->age), alpha);
+            }
           a[pop] = e->age;
         }
     }
@@ -1093,8 +1115,17 @@ long mlh_count_events_above(world_fmt *world, double t0)
    by the multiplier move. */
 
 /* probg_treetimes() for Mittag-Leffler runs within mlh_supported() */
+/* test switches read once (getenv was ~1% of a skyline run) */
+static int mlh_env(int *v, const char *name)
+{
+  if (*v < 0)
+    *v = getenv(name) != NULL;
+  return *v;
+}
+
 double mlh_probg_treetimes(world_fmt *world)
 {
+  static int env_gatecheck = -1, env_restartcheck = -1, env_a1check = -1, env_infcheck = -1;
   static mlh_list L;
   static double *a = NULL;
   static long aalloc = 0;
@@ -1129,7 +1160,7 @@ double mlh_probg_treetimes(world_fmt *world)
 #else
   {
     const double a0 = a[0];
-    if (getenv("MIGRATE_MLH_GATECHECK") != NULL && world->timeelements > 2 && !world->has_mlalpha)
+    if (mlh_env(&env_gatecheck, "MIGRATE_MLH_GATECHECK") && world->timeelements > 2 && !world->has_mlalpha)
       {   /* with every skyline multiplier at 1 the segment density must equal
              probg_treetimes_local() (gated migration included) */
         static double worst = 0.0;
@@ -1157,7 +1188,7 @@ double mlh_probg_treetimes(world_fmt *world)
         myfree(keep);
         myfree(b);
       }
-    if (getenv("MIGRATE_MLH_RESTARTCHECK") != NULL && world->timeelements > 2 && world->has_growth)
+    if (mlh_env(&env_restartcheck, "MIGRATE_MLH_RESTARTCHECK") && world->timeelements > 2 && world->has_growth)
       {   /* restarted growth with tau_s equals continuous growth with
              tau_s exp(g t_s) */
         static double worst = 0.0;
@@ -1189,8 +1220,10 @@ double mlh_probg_treetimes(world_fmt *world)
       }
     {
       const double lp = mlh_logp_perpop(world, &L, a) + mlh_div_logp(world, &L, a0);
-      if (getenv("MIGRATE_MLH_A1CHECK") != NULL)
-        {   /* every alpha 1: the density must equal probg_treetimes_local() */
+      if (mlh_env(&env_a1check, "MIGRATE_MLH_A1CHECK") && world->timeelements <= 2)
+        {   /* every alpha 1: the density must equal probg_treetimes_local(),
+               which has no skyline segments (with segments use
+               MIGRATE_MLH_GATECHECK, which sets the multipliers to 1) */
           static long nchk = 0;
           static double worst = 0.0;
           boolean all1 = TRUE;
@@ -1209,7 +1242,7 @@ double mlh_probg_treetimes(world_fmt *world)
                 }
             }
         }
-      if (!isfinite(lp) && getenv("MIGRATE_MLH_INFCHECK") != NULL)
+      if (!isfinite(lp) && mlh_env(&env_infcheck, "MIGRATE_MLH_INFCHECK"))
         {
           static long shown = 0;
           long i;

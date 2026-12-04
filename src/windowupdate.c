@@ -1969,7 +1969,9 @@ windowed_joint_update_core (world_fmt * world)
   MYREAL logq_bridge_old = 0.0, logq_bridge_new = 0.0;
   boolean bridge_failed = FALSE;
   static boolean selftest_done = FALSE;
-  boolean debug = (getenv ("MIGRATE_WINDOW_DEBUG") != NULL);
+  static int debug = -1;   /* read once */
+  if (debug < 0)
+    debug = (getenv ("MIGRATE_WINDOW_DEBUG") != NULL);
 
   if (debug && !selftest_done)
     {
