@@ -628,14 +628,26 @@ void tune_heating_ladder (world_fmt ** universe, long hchains,
 #endif
       if (worst < TUNE_MINACCEPT)
         {
-          warning ("[%i] the heating ladder cannot be tuned with %li chains on these data:\n",
+          /* Say what is actually wrong: the beta grid, not the exchanging.
+             TI/BTI and SS never require the chains to swap states -- each
+             chain samples its own power posterior. What they require is a
+             path in beta fine enough that neighbouring power posteriors
+             overlap. Swap acceptance is the natural diagnostic because the
+             exchange probability min(1,exp((b_i-b_j)(lnL_j-lnL_i))) is a
+             function of exactly that overlap, not because swapping is a
+             precondition of either estimator. */
+          warning ("[%i] the %li-chain ladder is too coarsely spaced in beta for these data:\n",
                    myID, hchains);
-          warning ("[%i]   chains %li and %li still swap %.1f%% of the time after tuning.\n",
+          warning ("[%i]   neighbouring chains %li and %li overlap so little that %.1f%% of\n",
                    myID, worstpair, worstpair + 1, (double) (100. * worst));
-          warning ("[%i]   Tuning moves resolution between neighbouring pairs, it cannot add\n", myID);
-          warning ("[%i]   any: the span from beta=1 to the hottest chain is fixed. Chains\n", myID);
-          warning ("[%i]   that never swap make TI, BTI and SS disagree. Use more chains,\n", myID);
-          warning ("[%i]   for example heating=TUNE:%li:POWER:%li.\n",
+          warning ("[%i]   their swap proposals are accepted. TI, BTI and SS do not need the\n", myID);
+          warning ("[%i]   chains to exchange states, they need a smooth path from cold to\n", myID);
+          warning ("[%i]   hot; swap acceptance measures the overlap that path is made of.\n", myID);
+          warning ("[%i]   Near zero, TI and BTI resolve E_beta[lnL] poorly between those two\n", myID);
+          warning ("[%i]   rungs and the SS ratio across them is a high-variance importance\n", myID);
+          warning ("[%i]   ratio, which is how the estimators come to disagree.\n", myID);
+          warning ("[%i]   Tuning only redistributes resolution -- the span from beta=1 to the\n", myID);
+          warning ("[%i]   hottest chain is fixed -- so add chains: heating=TUNE:%li:POWER:%li.\n",
                    myID, options->heating_interval, 2 * hchains);
         }
     }

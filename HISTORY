@@ -12,6 +12,18 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 5   Migrate 6.1.129 Fixed a crash in the PDF skyline plot for divergence
+             models. pdf_skyline_histogram() set the plot's population only for a
+             species pair's divergence-time parameter; for its spread parameter the
+             population stayed -1 and the tip-date loop then indexed numind[-1]. Any
+             divergence model run with a datefile and a skyline plot died there --
+             after the MCMC had finished and the outfile was written, so only the PDF
+             was lost. The spread parameter's plot is also labelled now (symbol_S); it
+             had no label at all. Reworded the heating=TUNE spacing warning: TI, BTI
+             and SS do not require the chains to exchange states, they require a smooth
+             path in beta, and swap acceptance is the diagnostic for the overlap that
+             path is made of, not a precondition of the estimators [Peter Beerli].
+
 December 4   Migrate 6.1.128 New heating=TUNE:SKIP:LADDER:N. The formula ladders space
              beta as x^(1/shape), which at shape 0.3 (POWER) leaves one very wide gap
              at beta=1: POWER:8 jumps 1 -> 0.598, and on data with a wide log-likelihood

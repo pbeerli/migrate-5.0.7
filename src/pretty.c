@@ -1071,7 +1071,9 @@ void pdf_histogram_plus(double *binvals, MYREAL *std,
         pop = topop;
         //	for(pop=0; pop < world->numpop; pop++)
         //  {
-        if(world->data->numind != NULL)
+        /* a caller that could not work out which population this plot
+           belongs to passes -1; never index numind/sampledates with it */
+        if(pop >= 0 && pop < world->numpop && world->data->numind != NULL)
         {
             for(ind = 0; ind < world->data->numind[pop][0]; ind++)
             {
@@ -8795,11 +8797,22 @@ pdf_skyline_histogram(long loci, long numparams,  world_fmt *world, boolean enla
 	    else
 	      {
 		s = get_which_species_model(i,world->species_model,world->species_model_size);
-		if (i==s->paramindex_mu)
+		/* Both divergence parameters of a species pair must set topop: it
+		   is the population whose tip dates are drawn along the x axis
+		   further down. The spread parameter (paramindex_sigma) used to
+		   fall through with topop still -1, and the tip-date loop then
+		   indexed numind[-1] and crashed -- any divergence model with a
+		   datefile and a skyline plot. get_which_species_model() returns
+		   NULL for anything that is neither, so the NULL check is not
+		   decoration. */
+		if (s != NULL)
 		  {
 		    frompop = s->from;
 		    topop   = s->to;
-		    symbol_D(lx-40, ly+125, 12, frompop+1, topop+1);
+		    if (i==s->paramindex_mu)
+		      symbol_D(lx-40, ly+125, 12, frompop+1, topop+1);
+		    else
+		      symbol_S(lx-40, ly+125, 12, frompop+1, topop+1);
 		  }
 	      }
 	  }
