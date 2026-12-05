@@ -24,6 +24,7 @@ void      print_marginal_like(char *temp, long *c, world_fmt * world);
 #endif
 
 MYREAL sumbezier(long intervals, MYREAL x0, MYREAL y0, MYREAL x1, MYREAL y1, MYREAL x2, MYREAL y2, MYREAL *ratio);
+boolean ti_binned (world_fmt *world, long locus, double *ti, double *bti);
 
 
 
@@ -270,6 +271,31 @@ void  print_marginal_order(char *buf, long *bufsize, world_fmt *world)
   *bufsize += mysnprintf(buf+ *bufsize,LINESIZE,"# --  %s\n", "Marginal log(likelihood) [Harmonic mean]");
 }
 
+/* The TI total written into the bayesfile / mdim record.
+
+   A static ladder -- including heating=TUNE, whose ladder is tuned in
+   burn-in and then frozen before any sample is taken -- is described by
+   options->heat[], and the caller has already integrated over it. ADAPTIVE
+   heating is not: every chain's beta moves during the run, so no single
+   ladder describes the samples that were collected.
+
+   The old adaptive branch read options->averageheat[], which world.c
+   allocates with mycalloc and which NOTHING in the program ever writes, so
+   this column was the trapezoid of a row of zeros. It would have been wrong
+   even if filled, because averageheat accumulates 1/heat, i.e. temperature,
+   while the quadrature needs beta. calculate_BF() already bins every sample
+   by its own beta for precisely this case, so integrate those bins instead;
+   that is also what the outfile's TI column reports, so the two now agree
+   instead of disagreeing silently. Fewer than two occupied bins leaves
+   nothing honest to print, hence NAN. */
+static MYREAL ti_lsum_adaptive (world_fmt *world, long locus, MYREAL lsum)
+{
+  double ti_b, bti_b;
+  if (world->options->adaptiveheat == NOTADAPTIVE)
+    return lsum;
+  return ti_binned (world, locus, &ti_b, &bti_b) ? (MYREAL) ti_b : (MYREAL) NAN;
+}
+
 #if defined(MPI) && !defined(PARALIO) /* */
 
 void      print_marginal_like(float *temp, long *z, world_fmt * world)
@@ -287,12 +313,12 @@ void      print_marginal_like(float *temp, long *z, world_fmt * world)
 	{
 	  heat0 = 1./world->options->heat[t-1];
 	  heat1 = 1./world->options->heat[t];
-	  // this ignores adaptive heating for MPI!!!!
 	  temp[*z] = (float) world->bf[locus * hc + t-1];
 	  *z += 1;
 	  lsum += (heat0 - heat1) * ((world->bf[locus * hc + t-1] + world->bf[locus * hc + t]) * 0.5);
 	}
       temp[(*z)++] =  (float) world->bf[locus * hc + t-1];
+      lsum = ti_lsum_adaptive (world, locus, lsum);
       temp[(*z)++] =  (float) lsum;
 #ifdef DEBUG
       //printf("@MARGLIKE %f %f\n@",  world->bf[locus * hc + t-1], temp[(*z)-2]);
@@ -320,20 +346,13 @@ void      print_marginal_like(char *temp, long *c, world_fmt * world)
       lsum = 0.;
       for(t=1; t < hc; t++)
 	{
-	  if(world->options->adaptiveheat!=NOTADAPTIVE)
-	    {
-	      heat0 = world->options->averageheat[t-1];
-	      heat1 = world->options->averageheat[t];
-	    }
-	  else
-	    {
-	      heat0 = 1./ world->options->heat[t-1];
-	      heat1 = 1./ world->options->heat[t];
-	    }
+	  heat0 = 1./ world->options->heat[t-1];
+	  heat1 = 1./ world->options->heat[t];
 	  *c += mysnprintf(temp+ *c,LINESIZE,"\t%f", world->bf[locus * hc + t-1]);
 	  lsum += (heat0 - heat1) * ((world->bf[locus * hc + t-1] + world->bf[locus * hc + t]) * 0.5);
 	}
       *c += mysnprintf(temp + *c,LINESIZE,"\t%f", world->bf[locus * hc + t-1]);
+      lsum = ti_lsum_adaptive (world, locus, lsum);
       *c += mysnprintf(temp + *c,LINESIZE,"\t%f", lsum);
     }
   *c += mysnprintf(temp + *c,LINESIZE,"\t%f", world->hmscale[locus] - log(world->hm[locus]));

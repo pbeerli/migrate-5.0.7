@@ -1,4 +1,13 @@
-AC_INIT([migrate-n], [6.1.127], [beerli@fsu.edu])
+# The version lives in src/definitions.h (MIGRATEVERSION), which is what the
+# program prints. Read it here so configure cannot drift behind a bump, as it
+# had (configure said 7.0.150 while the program said 7.0.152). CMakeLists.txt
+# reads the same line. m4_esyscmd_s runs at autoreconf time, so after bumping
+# the version regenerate configure with `autoreconf -f -i`: without -f,
+# autom4te.cache replays the previous expansion and configure keeps reporting
+# the old version (seen while making this very change).
+AC_INIT([migrate-n],
+        m4_esyscmd_s([awk '/define MIGRATEVERSION/ {gsub(/"/, "", $3); print $3}' src/definitions.h]),
+        [beerli@fsu.edu])
 AC_CONFIG_SRCDIR([src/main.c])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIRS([m4])

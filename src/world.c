@@ -430,8 +430,6 @@ fill_worldoptions (worldoption_fmt * wopt, option_fmt * options, long numpop)
     wopt->adaptiveheat = options->adaptiveheat;
     if (wopt->heat==NULL)
       wopt->heat = (MYREAL *) mycalloc (wopt->heated_chains, sizeof (MYREAL));
-    if (wopt->averageheat==NULL)
-      wopt->averageheat = (MYREAL *) mycalloc (wopt->heated_chains, sizeof (MYREAL));
     memcpy (wopt->heat, options->heat, sizeof (MYREAL) * (size_t) wopt->heated_chains);
     wopt->profilemethod = options->profilemethod;
     wopt->printprofile = options->printprofile;

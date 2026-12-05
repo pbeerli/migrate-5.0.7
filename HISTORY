@@ -12,6 +12,16 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 5   Migrate 6.1.130 Ported from 7.0.153: the thermodynamic-integration
+             column of the bayes-allfile no longer integrates over
+             options->averageheat[], an array that is allocated and never written
+             (and is in temperature, not beta); it uses the samples already binned
+             by their own beta, as the outfile's TI column does, and the dead array
+             is gone. Inert in this version, where adaptive heating falls back to
+             static, but the code is now the same in both trees. configure.ac reads
+             the version from src/definitions.h instead of carrying its own copy,
+             which had drifted two releases behind [Peter Beerli].
+
 December 5   Migrate 6.1.129 Fixed a crash in the PDF skyline plot for divergence
              models. pdf_skyline_histogram() set the plot's population only for a
              species pair's divergence-time parameter; for its spread parameter the

@@ -1342,7 +1342,9 @@ typedef struct _worldoption
   MYREAL *inheritance_scalars;
   boolean prioralone;
   MYREAL *heat;
-  MYREAL *averageheat;
+  /* options->averageheat was allocated here and never written;
+     the only reader (print_marginal_like) summed its zeros. Removed
+     2026-12-05 -- the adaptive TI uses the beta bins instead. */
 #ifdef LONGSUM
 
     boolean fluctuate;
