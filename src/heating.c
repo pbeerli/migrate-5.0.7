@@ -37,6 +37,10 @@ Heating handler for threaded heating
 #include "mcmc.h"
 #include "sighandler.h"
 #include "random.h"
+#include "tools.h"    /* mysnprintf */
+#ifdef MPI
+#include "migrate_mpi.h"   /* FPRINTF is mpi_fprintf under MPI */
+#endif
 #ifdef mPI
 #include "migrate_mpi.h"
 #endif
@@ -446,6 +450,196 @@ void adjust_temperatures_bounded(world_fmt ** universe, long hchains, long step,
     }
 }
 
+
+/* ---- heating=TUNE: tune the ladder in burn-in, then freeze it ---------
+   The formula ladders space beta as x^(1/shape) with x linear in the chain
+   index. At shape 0.3 (POWER) that leaves one huge gap at the cold end --
+   POWER:8 jumps beta 1 -> 0.598 -- and on data with a wide log-likelihood
+   spread the cold chain then never swaps, which is what makes TI/BTI/SS
+   disagree. LINEAR survived at 4 chains only because its gaps are even.
+
+   Tuning runs after burn-in and before sampling, so by the time any
+   marginal likelihood is accumulated the ladder is fixed and known. That
+   is the difference from heating=ADAPTIVE, which keeps moving beta (and
+   beta_min, the lower limit of the TI/SS integral) during sampling.
+
+   The gap of pair (i-1,i) grows when that pair swaps more often than
+   TUNE_TARGET and shrinks when it swaps less, then all gaps are rescaled
+   so that beta stays 1 at the cold end and pinned at the hot end. */
+#define TUNE_TARGET   0.30  /* wanted swap acceptance per adjacent pair */
+#define TUNE_KAPPA    1.00  /* step size of the multiplicative update */
+#define TUNE_MINGAP   1e-12 /* keep chains from collapsing onto each other */
+#define TUNE_MINACCEPT 0.01 /* below this a pair is effectively never swapping */
+#define TUNE_MEASURE_STEPS 5000 /* swap attempts per pair used to measure the frozen ladder */
+
+extern void run_one_update (world_fmt * world);
+extern long chance_swap_tree (world_fmt * tthis, world_fmt * that);
+
+/* one adjustment round: universe[i]->heat is beta, treeswapcount on the
+   colder chain of each pair counts that pair's accepted swaps */
+/* returns the lowest swap acceptance seen over this round, and sets
+   *worstpair to that pair's colder chain (1-based); the counters are
+   zeroed here, so the caller cannot read them afterwards */
+static MYREAL tune_temperatures (world_fmt ** universe, long hchains,
+                                 long attempts, long *worstpair)
+{
+  long i;
+  MYREAL *d;
+  MYREAL sum = 0.;
+  MYREAL worst = 1.0;
+  const MYREAL beta_cold = 1.0;
+  const MYREAL beta_hot = universe[hchains - 1]->heat; /* pinned */
+  const MYREAL span = beta_cold - beta_hot;
+  if (hchains < 3 || attempts <= 0 || span <= 0.)
+    return worst;
+  d = (MYREAL *) mycalloc (hchains, sizeof (MYREAL));
+  for (i = 1; i < hchains; i++)
+    {
+      MYREAL acc = (MYREAL) universe[i - 1]->treeswapcount / (MYREAL) attempts;
+      if (acc < worst)
+        {
+          worst = acc;
+          if (worstpair != NULL)
+            *worstpair = i;
+        }
+      d[i - 1] = universe[i - 1]->heat - universe[i]->heat;
+      if (d[i - 1] < TUNE_MINGAP)
+        d[i - 1] = TUNE_MINGAP;
+      d[i - 1] *= EXP (TUNE_KAPPA * (acc - TUNE_TARGET));
+      sum += d[i - 1];
+    }
+  if (sum <= 0.)
+    {
+      myfree (d);
+      return worst;
+    }
+  universe[0]->heat = beta_cold;
+  universe[0]->treeswapcount = 0;
+  for (i = 1; i < hchains; i++)
+    {
+      d[i - 1] *= span / sum;
+      universe[i]->heat = universe[i - 1]->heat - d[i - 1];
+      universe[i]->treeswapcount = 0;
+    }
+  /* the hot end is pinned exactly, so rounding cannot move the lower
+     limit of the TI/SS integral */
+  universe[hchains - 1]->heat = beta_hot;
+  myfree (d);
+  return worst;
+}
+
+/// Run every chain in lockstep with a swap attempt on every adjacent pair,
+/// adjusting the ladder every HEATCHECKINTERVAL steps; then write the tuned
+/// ladder back into options->heat[] (temperatures) and leave it fixed.
+/// Called once, after burn-in of the first locus, when heating=TUNE.
+void tune_heating_ladder (world_fmt ** universe, long hchains,
+                          option_fmt * options)
+{
+  long step, i;
+  long worstpair = 0;
+  MYREAL worst = 1.0;
+  const long steps = options->heat_tune_steps;
+  if (!options->heating || !options->heat_tune || hchains < 3 || steps <= 0)
+    return;
+  for (i = 0; i < hchains; i++)
+    universe[i]->treeswapcount = 0;
+  for (step = 1; step <= steps; step++)
+    {
+      for (i = 0; i < hchains; i++)
+        run_one_update (universe[i]);
+      /* every pair every step: the samples are discarded anyway, and it
+         makes the acceptance estimate exact instead of a random subset */
+      for (i = 1; i < hchains; i++)
+        universe[i - 1]->swapped += chance_swap_tree (universe[i], universe[i - 1]);
+      if ((step % HEATCHECKINTERVAL) == 0)
+        (void) tune_temperatures (universe, hchains, HEATCHECKINTERVAL,
+                                  &worstpair);
+    }
+  /* One measuring pass over the ladder that will actually be used. The
+     acceptance seen during tuning belongs to the ladder as it was then,
+     and a single 1000-attempt round is noisy enough that the worst pair
+     jumps around; this measures the frozen ladder, which is the number
+     worth reporting. No adjustment here. */
+  for (i = 0; i < hchains; i++)
+    universe[i]->treeswapcount = 0;
+  for (step = 0; step < TUNE_MEASURE_STEPS; step++)
+    {
+      for (i = 0; i < hchains; i++)
+        run_one_update (universe[i]);
+      for (i = 1; i < hchains; i++)
+        universe[i - 1]->swapped += chance_swap_tree (universe[i], universe[i - 1]);
+    }
+  worst = 1.0;
+  worstpair = 1;
+  for (i = 1; i < hchains; i++)
+    {
+      MYREAL acc = (MYREAL) universe[i - 1]->treeswapcount / (MYREAL) TUNE_MEASURE_STEPS;
+      if (acc < worst)
+        {
+          worst = acc;
+          worstpair = i;
+        }
+    }
+  /* what the tuned ladder actually achieved over the last round: tuning
+     can only move resolution between pairs, it cannot create it. If the
+     ladder has too few chains for the spread of log L in these data,
+     every pair stays near zero, every gap is scaled by nearly the same
+     factor, and the rescaling that keeps both ends pinned cancels it.
+     Say so, instead of leaving a silent Swap(0,0,0,...) in the run. */
+  /* freeze: options->heat[] is in temperature units, universe[]->heat is beta */
+  for (i = 0; i < hchains; i++)
+    {
+      options->heat[i] = 1. / universe[i]->heat;
+      universe[i]->treeswapcount = 0;
+      universe[i]->swapped = 0;
+      universe[i]->heatsum = 0.;
+      universe[i]->heatn = 0;
+    }
+  if (universe[0]->cold)
+    {
+      /* one call per line: under MPI FPRINTF is mpi_fprintf, and feeding it
+         the ladder one number at a time truncated the line */
+      {
+        char line[LINESIZE];
+        long used = 0;
+        for (i = 0; i < hchains; i++)
+          {
+            if (used > (long) sizeof (line) - 24)
+              break;
+            used += mysnprintf (line + used, (size_t) (sizeof (line) - (size_t) used),
+                                "%s%.4g", i > 0 ? " " : "", (double) options->heat[i]);
+          }
+        FPRINTF (stdout, "[%3i]            heating ladder tuned over %li steps, temperatures: %s\n",
+                 myID, steps, line);
+      }
+      FPRINTF (stdout, "[%3i]            lowest swap acceptance of any neighbouring pair: %.1f%% (chains %li and %li)\n",
+               myID, (double) (100. * worst), worstpair, worstpair + 1);
+#ifdef MPI
+      /* options->heat[] is never exchanged between ranks (only averageheat[]
+         is, see migrate_mpi.c mpi_collect_heat_master()), so every worker
+         tunes on its own first locus and the master -- which writes the
+         tables and runs no MCMC itself -- still holds the starting ladder.
+         The sampling is correct on each worker; only the reported ladder
+         is the one the run started from. */
+      warning ("[%i] heating=TUNE under MPI: each worker tunes its own ladder on its own\n", myID);
+      warning ("[%i]   first locus, and the temperatures printed in the outfile are the\n", myID);
+      warning ("[%i]   ones the run started from, not the tuned ones. The per-locus\n", myID);
+      warning ("[%i]   marginal likelihoods themselves use the tuned ladder above.\n", myID);
+#endif
+      if (worst < TUNE_MINACCEPT)
+        {
+          warning ("[%i] the heating ladder cannot be tuned with %li chains on these data:\n",
+                   myID, hchains);
+          warning ("[%i]   chains %li and %li still swap %.1f%% of the time after tuning.\n",
+                   myID, worstpair, worstpair + 1, (double) (100. * worst));
+          warning ("[%i]   Tuning moves resolution between neighbouring pairs, it cannot add\n", myID);
+          warning ("[%i]   any: the span from beta=1 to the hottest chain is fixed. Chains\n", myID);
+          warning ("[%i]   that never swap make TI, BTI and SS disagree. Use more chains,\n", myID);
+          warning ("[%i]   for example heating=TUNE:%li:POWER:%li.\n",
+                   myID, options->heating_interval, 2 * hchains);
+        }
+    }
+}
 
 void reset_weight(world_fmt *world)
 {

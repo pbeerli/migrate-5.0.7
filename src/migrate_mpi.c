@@ -3695,9 +3695,15 @@ long unpack_BF_buffer(MYREAL *buffer, long start, long locus, world_fmt * world)
 	  world->steppingstone_scalars[ii] = c;
 	}
     }
-  // adaptive heating: counts and sums add up
+  /* binned heating: counts and sums add up, and because they are addressed
+     by beta rather than by chain index this merge stays correct when two
+     ranks ran replicates of the same locus on differently tuned ladders */
   for(i=0; i < 3 * TI_NBINS; i++)
-    world->tibins[3 * TI_NBINS * locus + i] += buffer[z++];
+    {
+      const double tb = buffer[z++];
+      if (world->tibins != NULL)
+        world->tibins[3 * TI_NBINS * locus + i] += tb;
+    }
   world->am[locus] = n;
   return z;
 }
@@ -3718,8 +3724,9 @@ void reset_BF_locus(world_fmt * world, long locus)
       world->steppingstones[locus * hc + i] = 0.0;
       world->steppingstone_scalars[locus * hc + i] = 0.0;
     }
-  for (i = 0; i < 3 * TI_NBINS; i++)
-    world->tibins[3 * TI_NBINS * locus + i] = 0.0;
+  if (world->tibins != NULL)
+    for (i = 0; i < 3 * TI_NBINS; i++)
+      world->tibins[3 * TI_NBINS * locus + i] = 0.0;
 }
 
 long unpack_ess_buffer(MYREAL *buffer, long start, world_fmt *world)
@@ -3811,9 +3818,10 @@ long pack_BF_buffer(MYREAL **buffer, long start, long locus, world_fmt * world)
       (*buffer)[z++] = world->steppingstones[locus * hc + i];
       (*buffer)[z++] = world->steppingstone_scalars[locus * hc + i];
     }
-  // adaptive heating: log L binned by beta (counts and sums add up)
+  /* binned heating: always the same number of slots, zeros when this run
+     does not bin, so the buffer size stays in step with the master */
   for(i=0; i < 3 * TI_NBINS; i++)
-    (*buffer)[z++] = world->tibins[3 * TI_NBINS * locus + i];
+    (*buffer)[z++] = (world->tibins != NULL) ? world->tibins[3 * TI_NBINS * locus + i] : 0.0;
 #ifdef DEBUG
   printf("%i> packbuffer: z=%li - %li\n",myID,z-hc-2,z);
   for(ii=z-hc-2;ii<z;ii++)

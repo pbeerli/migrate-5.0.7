@@ -2104,6 +2104,24 @@ void run_chains (world_fmt ** universe,
           burnin_chain (universe[i]);
         }
 #endif
+      /* heating=TUNE: the chains have just burned in one at a time, with
+         no swapping at all, so there is no swap statistic yet. Run them
+         together for a short phase, tune the ladder spacing on the
+         observed acceptances, then freeze it. Done once; every later
+         locus and replicate uses the frozen ladder, so the beta values
+         that TI/BTI/SS integrate over are the same throughout. */
+      if (options->heat_tune && !options->heat_tuned)
+        {
+          long ht;
+          tune_heating_ladder (universe, EARTH->options->heated_chains, options);
+          options->heat_tuned = TRUE;
+          /* the per-world copy of the ladder is what marginallike.c reads
+             (world->options->heat[]), so it has to follow */
+          for (ht = 0; ht < EARTH->options->heated_chains; ht++)
+            if (universe[ht]->options->heat != NULL)
+              memcpy (universe[ht]->options->heat, options->heat,
+                      sizeof (MYREAL) * (size_t) EARTH->options->heated_chains);
+        }
       if (options->haplotyping)
         {
           long hc;

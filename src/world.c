@@ -1067,7 +1067,11 @@ init_world (world_fmt * world, data_fmt * data, option_fmt * options)
       world->steppingstones = world->am + world->loci;
       world->steppingstone_scalars = world->steppingstones + options->heated_chains * world->loci;
       world->steppingstone_counters = world->steppingstone_scalars + options->heated_chains * world->loci; 
-      world->tibins = (double *) mycalloc((size_t) (3 * TI_NBINS * world->loci), sizeof(double));
+      /* only the cold chain accumulates these and only these modes read them */
+      if (world->cold && (options->adaptiveheat != NOTADAPTIVE || options->heat_tune))
+        world->tibins = (double *) mycalloc((size_t) (3 * TI_NBINS * world->loci), sizeof(double));
+      else
+        world->tibins = NULL;
       for(locus=0;locus < world->loci; locus++)
 	{
 	  world->hmscale[locus] = 0.0;//HUGE

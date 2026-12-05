@@ -12,6 +12,24 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 4   Migrate 6.1.128 New heating=TUNE:SKIP:LADDER:N. The formula ladders space
+             beta as x^(1/shape), which at shape 0.3 (POWER) leaves one very wide gap
+             at beta=1: POWER:8 jumps 1 -> 0.598, and on data with a wide log-likelihood
+             spread the cold chain then never swaps (Swap(0,0,0,...)), which is what
+             makes TI, BTI and SS disagree. TUNE runs the chains together in a short
+             phase after burn-in, adjusts the spacing toward an equal swap rate, and
+             freezes the ladder before sampling starts, so the marginal likelihoods
+             still integrate over a fixed, known beta. The run reports the tuned
+             temperatures and the lowest swap acceptance of any neighbouring pair, and
+             says so when the ladder has too few chains to be rescued by tuning.
+             Works under MPI: the betas travel with the samples in the beta bins
+             (world_fmt.tibins), already shipped per locus, so the master -- which
+             runs no MCMC and holds the starting ladder -- never has to be told the
+             tuned one, and replicates of one locus on ranks with different ladders
+             still merge correctly. The bins went from 64 to 512 so no two rungs
+             share one, and are allocated only on the cold chain and only for
+             adaptive/TUNE runs: a default static run no longer pays for them.
+
 December 4   Migrate 6.1.127 Build fixes (ported from 7.0.150): zlib is found without
              pkg-config (macOS has zlib but no zlib.pc, so configure used to drop
              compressed-file support silently, or fail outright where pkg-config's m4

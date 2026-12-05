@@ -83,4 +83,6 @@ extern int tpool_add_work (tpool_t tpool, void *routine, void *arg, long z);
 
 extern void adjust_temperatures(world_fmt ** universe, long hchains, long step, long steps);
 extern void adjust_temperatures_bounded(world_fmt ** universe, long hchains, long step, long steps);
+/* heating=TUNE: tune the ladder after burn-in, then freeze it for sampling */
+extern void tune_heating_ladder(world_fmt ** universe, long hchains, option_fmt * options);
 #endif

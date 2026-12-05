@@ -556,6 +556,9 @@ void init_options (option_fmt * options)
     // heating options
     options->heating = 1;  /* default was changed to heating January 23*/
     options->adaptiveheat=NOTADAPTIVE;
+    options->heat_tune = FALSE;
+    options->heat_tuned = FALSE;
+    options->heat_tune_steps = HEAT_TUNE_STEPS;
     options->heating_interval = 1; //set to 1 on January 23
     options->heatedswap_off=FALSE;
     options->heat[0] = COLD;
@@ -1475,7 +1478,7 @@ print_options (FILE * file, world_fmt * world, option_fmt * options,
         {
             fprintf (file,
                      "   %s heating scheme\n      %li chains with %s temperatures\n      ",
-                     options->adaptiveheat!=NOTADAPTIVE ? (options->adaptiveheat==STANDARD ? "Adaptive_Standard" : "Bounded_adaptive") : "Static", options->heated_chains, options->adaptiveheat ? "start" : "" );
+                     options->adaptiveheat!=NOTADAPTIVE ? (options->adaptiveheat==STANDARD ? "Adaptive_Standard" : "Bounded_adaptive") : (options->heat_tune ? "Tuned_in_burnin" : "Static"), options->heated_chains, options->adaptiveheat ? "start" : "" );
             for (i = 0; i < options->heated_chains - 1; i++)
                 fprintf (file, "%5.2f,", options->heat[i]);
 	    if(!options->heatedswap_off)
@@ -3648,7 +3651,7 @@ void print_parm_heating(long *bufsize, char **buffer, long *allocbufsize, option
 {
     long i;
     char fp[LINESIZE];
-    mysnprintf(fp,LINESIZE, "heating=%s", options->heating ? (options->adaptiveheat!=NOTADAPTIVE  ? (options->adaptiveheat==STANDARD ? "ADAPTIVE_standard" : "Bounded_adaptive") : "YES") : "NO\n");
+    mysnprintf(fp,LINESIZE, "heating=%s", options->heating ? (options->adaptiveheat!=NOTADAPTIVE  ? (options->adaptiveheat==STANDARD ? "ADAPTIVE_standard" : "Bounded_adaptive") : (options->heat_tune ? "TUNE" : "YES")) : "NO\n");
     add_to_buffer(fp,bufsize,buffer, allocbufsize);
 
     if (options->heating)
@@ -5051,10 +5054,18 @@ print_parm_comment(&bufsize, buffer, allocbufsize, "Report M (=migration rate/mu
     print_parm_comment(&bufsize, buffer, allocbufsize, "Schemes to improve MCMC searching and/or thermodynamic integration");
     print_parm_br(&bufsize, buffer, allocbufsize);
     print_parm_comment(&bufsize, buffer, allocbufsize, "Heating schemes {MCMCMC = MC cubed}");
-    print_parm_comment(&bufsize, buffer, allocbufsize, "   Syntax: heating=< NO | <YES | ADAPTIVE>:SKIP:TEMPERATURES");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   Syntax: heating=< NO | <YES | TUNE>:SKIP:TEMPERATURES");
     print_parm_comment(&bufsize, buffer, allocbufsize, "       NO    No heating");
     print_parm_comment(&bufsize, buffer, allocbufsize, "       YES   heating using TEMPERATURES");
-    print_parm_comment(&bufsize, buffer, allocbufsize, "       ADAPTIVE adaptive heating using start TEMPERATURES [fails sometimes!!]");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "       TUNE  start from TEMPERATURES, then tune the spacing in a short");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             phase after burn-in until every neighbouring pair swaps, and");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             keep that ladder fixed for the whole run. Use this when the");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             run reports Swap(0,0,...): a formula ladder can leave a gap");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             too wide for the data, and chains that never swap make the");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             marginal likelihoods (TI/BTI/SS) disagree. The temperatures");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             no longer move once sampling starts, so the marginal");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "             likelihoods integrate over a fixed, known beta");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "       ADAPTIVE not available in this version, falls back to static");
     print_parm_comment(&bufsize, buffer, allocbufsize, "       SKIP skip that many comparisons, this lengthens the run by SKIP");
     print_parm_comment(&bufsize, buffer, allocbufsize, "           TEMPERATURES    { 1.0, temp1, temp2, temp3 .. tempn}");
     print_parm_comment(&bufsize, buffer, allocbufsize, "                        or LINEAR:N  N chains, inverse temperatures (beta = 1/T)");
@@ -5072,6 +5083,7 @@ print_parm_comment(&bufsize, buffer, allocbufsize, "Report M (=migration rate/mu
     print_parm_comment(&bufsize, buffer, allocbufsize, "    Example: heating=YES:1:LINEAR:4   [same as {1.0,1.5,3.0,1000000.0}]");
     print_parm_comment(&bufsize, buffer, allocbufsize, "    Example: heating=YES:1:POWER:5    [same as {1.0,2.61,10.08,101.59,1000000.0}]");
     print_parm_comment(&bufsize, buffer, allocbufsize, "    Example: heating=YES:1:POWER:5:0.5  [same as {1.0,1.78,4.0,16.0,1000000.0}]");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "    Example: heating=TUNE:1:POWER:16  [POWER:16 as the start, then tuned]");
     print_parm_comment(&bufsize, buffer, allocbufsize, "Heating:  swapping chains");
     print_parm_comment(&bufsize, buffer, allocbufsize, "    Syntax: heated-swap=< YES | NO >");
     print_parm_comment(&bufsize, buffer, allocbufsize, "        YES  swapping of chains enabled [DEFAULT]");
@@ -7013,6 +7025,11 @@ numbercheck (option_fmt * options, char *var, char *value)
             options->heating = 1;
             options->adaptiveheat = NOTADAPTIVE;
             break;
+        case 'T': //tune the ladder during burn-in, then freeze it
+            options->heating = 1;
+            options->adaptiveheat = NOTADAPTIVE;
+            options->heat_tune = TRUE;
+            break;
         case 'Y':
         case 'P':
             options->heating = 1;
@@ -7021,6 +7038,7 @@ numbercheck (option_fmt * options, char *var, char *value)
         case 'N':
             options->heating=0;
             options->adaptiveheat=NOTADAPTIVE;
+            options->heat_tune = FALSE;
 	    options->heated_chains = 1;
             break;
         default:

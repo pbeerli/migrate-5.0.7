@@ -1069,6 +1069,14 @@ typedef struct _option
   long numpop;
   MYREAL heat[50];
   boolean adaptiveheat;
+  /* heating=TUNE:...: tune the ladder spacing in a short phase after
+     burn-in, then freeze it for sampling. adaptiveheat stays NOTADAPTIVE,
+     so TI/BTI/SS see fixed, known beta -- unlike heating=ADAPTIVE, which
+     keeps moving beta (and beta_min) while the marginal likelihood is
+     being accumulated. See heating.c tune_temperatures(). */
+  boolean heat_tune;
+  long heat_tune_steps;
+  boolean heat_tuned;   /* set once the ladder has been tuned and frozen */
   long heating_interval;
   long heated_chains;
   /* save genealogy summary options */

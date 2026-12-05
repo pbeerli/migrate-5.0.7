@@ -36,8 +36,15 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 // force VERSIONS (in earlier versions this was defined in the Makefiles
 // it is cleaner to do here
-#define TI_NBINS 64          /* adaptive heating: beta bins for thermodynamic integration */
-#define MIGRATEVERSION "6.1.127"
+/* beta bins for thermodynamic integration, used by adaptive heating and by
+   heating=TUNE (the ladder is fixed but tuned per worker, so the master
+   cannot supply the betas). 512 bins keep every rung of every ladder in its
+   own bin; 64 merged 6 of LINEAR:32's rungs and 19 of LINEAR:50's. A
+   collision costs a node, it is not fatal. world_fmt.tibins is allocated
+   only on the cold chain and only for those modes, so a default static run
+   now pays nothing where it used to pay unconditionally. */
+#define TI_NBINS 512
+#define MIGRATEVERSION "6.1.128"
 #define MIGRATESUBVERSION "December-4-2026"
 
 #define MAINTAINER "Peter Beerli <beerli@fsu.edu>"
@@ -678,6 +685,10 @@ long chains is used */
 #define NOTADAPTIVE            0 /*static heating scheme*/
 #define STANDARD               1 /*adaptive heating scheme*/
 #define BOUNDED                2 /*bounded adaptive scheme*/
+/* heating=TUNE: how many lockstep steps the ladder-tuning phase runs
+   between burn-in and sampling (heating.c tune_heating_ladder). Ten
+   adjustment rounds of HEATCHECKINTERVAL steps each. */
+#define HEAT_TUNE_STEPS    10000
 /* maximization material*/
 #define SINGLELOCUS            0L /*+ */
 #define MULTILOCUS             1L /*+ */

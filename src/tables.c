@@ -85,11 +85,26 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
     {
       long hci;
       fprintf (file, "Heating: %s, %ld chains, swap attempted every %ld step%s\n",
-	       (options->adaptiveheat != NOTADAPTIVE) ? "adaptive" : "static",
+	       (options->adaptiveheat != NOTADAPTIVE) ? "adaptive"
+	       : (options->heat_tune ? "tuned in burn-in, then fixed" : "static"),
 	       options->heated_chains, options->heating_interval,
 	       options->heating_interval == 1 ? "" : "s");
-      fprintf (file, "  temperature%s:",
-	       (options->adaptiveheat != NOTADAPTIVE) ? "s at the start" : "s");
+      if (options->heat_tune)
+	{
+#ifdef MPI
+	  /* the master runs no MCMC and holds the ladder the run started
+	     from; every worker tuned its own on its own first locus. The
+	     marginal likelihoods use the betas the workers actually ran,
+	     carried per locus in the beta bins. */
+	  fprintf (file, "  each worker tuned its own ladder; these are the temperatures\n");
+	  fprintf (file, "  the run started from:");
+#else
+	  fprintf (file, "  tuned temperatures:");
+#endif
+	}
+      else
+	fprintf (file, "  temperature%s:",
+		 (options->adaptiveheat != NOTADAPTIVE) ? "s at the start" : "s");
       for (hci = 0; hci < options->heated_chains; hci++)
 	{
 	  /* 6 per line keeps a 32-rung ladder readable and never splits a
@@ -228,7 +243,8 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
 	  lsum += heat1 * val1;
 	  {   /* adaptive heating: integrate over the samples binned by beta */
 	    double ti_b, bti_b;
-	    if (options->adaptiveheat != NOTADAPTIVE && ti_binned (world, locus, &ti_b, &bti_b))
+	    if ((options->adaptiveheat != NOTADAPTIVE || options->heat_tune)
+		&& ti_binned (world, locus, &ti_b, &bti_b))
 	      {
 		lsum = locusweight[locus] * ti_b;
 		lsum0 = 0.0;

@@ -195,8 +195,17 @@ void calculate_BF(world_fmt **universe, option_fmt *options)
 	    {
 	      warning("[%i] locus %li chain %li: TI sample skipped (am=%f, log L=%g)\n", myID, locus, i, world->am[locus], xx);
 	    }
-	  if (options->adaptiveheat != NOTADAPTIVE && xx > (double) -HUGE)
-	    {   /* the chain's temperature changes: bin the sample by its beta */
+	  if ((options->adaptiveheat != NOTADAPTIVE || options->heat_tune)
+	      && world->tibins != NULL && xx > (double) -HUGE)
+	    {   /* Bin the sample by its own beta, so the beta travels with the
+		   value. Adaptive heating needs it because the temperature
+		   moves; heating=TUNE needs it because the ladder is tuned per
+		   worker and pack_BF_buffer() ships bf[] without any beta, so
+		   the master cannot pair the shipped means with the right
+		   quadrature weights. Binning also keeps the replicate merge
+		   in unpack_BF_buffer() correct: bins add up by beta, while
+		   bf[] would be averaged by chain index across ranks whose
+		   ladders differ. */
 	      const double beta = universe[i]->heat;
 	      long bin = (long) (pow (beta > 0.0 ? beta : 0.0, 0.25) * TI_NBINS);
 	      double *tb;
@@ -364,6 +373,8 @@ boolean ti_binned (world_fmt *world, long locus, double *ti, double *bti)
 {
   double b[TI_NBINS], l[TI_NBINS], last = 0.0, ratio2 = 0.0;
   long k, n = 0;
+  if (world->tibins == NULL)   /* not a binned-heating run */
+    return FALSE;
   for (k = TI_NBINS - 1; k >= 0; k--)   /* from beta 1 down */
     {
       const double *tb = world->tibins + 3 * (locus * TI_NBINS + k);
@@ -435,7 +446,8 @@ void ckpt_write_locus (world_fmt *world, option_fmt *options, long locus)
     fprintf (f, "%.17g %.17g %.17g\n", world->bf[locus * hc + i], world->steppingstones[locus * hc + i],
              world->steppingstone_scalars[locus * hc + i]);
   for (i = 0; i < 3 * TI_NBINS; i++)
-    fprintf (f, "%.17g\n", world->tibins[3 * TI_NBINS * locus + i]);
+    fprintf (f, "%.17g\n",
+             world->tibins != NULL ? world->tibins[3 * TI_NBINS * locus + i] : 0.0);
   fclose (f);
 }
 
@@ -485,8 +497,13 @@ void ckpt_restore (world_fmt *world, option_fmt *options)
                     &world->steppingstone_scalars[locus * hc + i]) != 3)
           warning ("recover: %s is incomplete\n", name);
       for (i = 0; i < 3 * TI_NBINS; i++)
-        if (fscanf (f, "%lf", &world->tibins[3 * TI_NBINS * locus + i]) != 1)
-          warning ("recover: %s is incomplete\n", name);
+        {
+          double tb = 0.0;
+          if (fscanf (f, "%lf", &tb) != 1)
+            warning ("recover: %s is incomplete\n", name);
+          else if (world->tibins != NULL)
+            world->tibins[3 * TI_NBINS * locus + i] = tb;
+        }
       fclose (f);
     }
 }
