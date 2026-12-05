@@ -135,6 +135,27 @@ Command Line Tools are missing or stale:
     xcode-select --install
     sudo xcode-select --reset        # if they are installed but not found
 
+**macOS on Apple Silicon: headers from `/usr/local/include`, or a `mpicc`
+that builds nothing that runs** — Homebrew on Apple Silicon installs into
+`/opt/homebrew`, so anything in `/usr/local` is usually left over from an
+Intel Mac, carried across by Migration Assistant or by an old Homebrew. The
+compiler searches `/usr/local/include` *before* the SDK, so a stray
+`stdlib.h` there shadows the real one, and warnings such as "pointer is
+missing a nullability type specifier" naming a file under
+`/usr/local/include` are the giveaway. Check which header is really used:
+
+    echo '#include <stdlib.h>' | cc -E -xc - | grep -m3 'stdlib\.h"'
+
+A healthy machine names only a path inside `MacOSX.sdk`. An Intel-era
+`/usr/local/lib` is the same hazard at link time, and an Intel `mpicc` in
+`/usr/local/bin` will be detected and then produce a binary for the wrong
+architecture. Test it reversibly before deleting anything:
+
+    sudo mv /usr/local/include /usr/local/include.disabled
+
+and move it back if that was not the cause. `file /usr/local/lib/*.dylib`
+reporting `x86_64` confirms the machine inherited an Intel `/usr/local`.
+
 **macOS with Homebrew: configure finds nothing even though you installed it**
 — Homebrew on Apple Silicon lives in `/opt/homebrew`, which is not on a
 default `PATH` for non-login shells, and its zlib is keg-only. If you want
