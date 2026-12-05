@@ -187,7 +187,7 @@ fi
 if test "x$have_libhpdf" = xyes; then
   summary_hpdf="system ($LIBHPDF_LIBS)"
 else
-  summary_hpdf="bundled lib/haru"
+  summary_hpdf="bundled lib/haru${hpdf_synced:+ ($hpdf_synced)}"
 fi
 if test "x$have_mpi" = xyes; then
   summary_mpi="yes ($MPICC)"
