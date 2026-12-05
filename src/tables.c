@@ -76,6 +76,35 @@ void print_bayesfactor(world_fmt **universe, option_fmt * options)
 
   fprintf(file,"\n\n\nLog-Probability of the data given the model (marginal likelihood = log(P(D|thisModel))\n");
   fprintf(file,"--------------------------------------------------------------------\n[Use this value for Bayes factor calculations:\nBF = Exp[log(P(D|thisModel) - log(P(D|otherModel)]\nshows the support for thisModel]\n\n");
+  /* The ladder belongs with these numbers: TI, BTI and SS are all integrals
+     over the temperature path, so how many rungs there were and how far
+     apart they sat decides how much the values can be trusted. It is
+     printed in its own section further down, but by then the reader has
+     already compared two models. */
+  if (options->heating)
+    {
+      long hci;
+      fprintf (file, "Heating: %s, %ld chains, swap attempted every %ld step%s\n",
+	       (options->adaptiveheat != NOTADAPTIVE) ? "adaptive" : "static",
+	       options->heated_chains, options->heating_interval,
+	       options->heating_interval == 1 ? "" : "s");
+      fprintf (file, "  temperature%s:",
+	       (options->adaptiveheat != NOTADAPTIVE) ? "s at the start" : "s");
+      for (hci = 0; hci < options->heated_chains; hci++)
+	{
+	  /* 6 per line keeps a 32-rung ladder readable and never splits a
+	     number across lines */
+	  if (hci > 0 && (hci % 6) == 0)
+	    fprintf (file, "\n              ");
+	  fprintf (file, " %.4g", (double) options->heat[hci]);
+	}
+      fprintf (file, "\n");
+    }
+  else
+    {
+      fprintf (file, "Heating: none (1 chain). TI, BTI and SS need heated chains;\n");
+      fprintf (file, "         only the harmonic mean HS(3) is available, and it is poor.\n");
+    }
   /* adaptive heating changes the chain temperatures during the run: TI and
      BTI integrate over the samples binned by their temperature
      (ti_binned(), marginallike.c); one mean per chain at its average
