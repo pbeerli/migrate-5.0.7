@@ -56,6 +56,9 @@
 
 #include "sighandler.h"
 #include <wchar.h>
+#ifndef WIN32
+#include <unistd.h>   /* _exit(): the only async-signal-safe way out */
+#endif
 #include "migrate_mpi.h"
 #ifdef ZNZ
 #include "znzlib.h"
@@ -89,9 +92,11 @@ signalhandling (long switcher)
     {
 #ifndef WIN32
 #ifndef __MWERKS__
-#ifdef SIGIOT
-        signal (SIGIOT, signalhandler);
-#endif
+/* SIGIOT is SIGABRT on Linux. abort() comes from glibc's own heap checks
+   ("double free or corruption"), i.e. the heap is already broken: running
+   our handler there printed a wrong message and then deadlocked in exit()
+   (see below), so the rank never died and the whole MPI job hung. Leave
+   SIGABRT to the system, which dumps core and ends the job. */
         signal (SIGTRAP, signalhandler);
         signal (SIGBUS, signalhandler);
 	//              signal (SIGUSR1, signalhandler);
@@ -130,6 +135,14 @@ signalhandling (long switcher)
     }
 }
 
+/* The handler leaves through _exit(), never exit(). exit() runs the atexit
+   and _dl_fini destructors; UCX's destructor calls free(), and when the
+   signal arrived from inside malloc/free (a heap abort, or a segfault in
+   allocator-adjacent code) the arena lock is already held by the interrupted
+   frame, so that free() blocks for ever. The rank then neither runs nor
+   dies: the MPI master waits in MPI_Recv and the job hangs silently until
+   its wall limit (seen 2026-12-06, 25 h on 9 cores). _exit() skips all of
+   that and the nonzero status brings the job down at once. */
 void
 signalhandler (int sig)
 {
@@ -148,13 +161,13 @@ signalhandler (int sig)
         fprintf(stderr, "On node %i happened a", myID);
 #endif
 
-        fprintf (stderr, "\nSEVERE ERROR: Input/Output problem!\n");
+        fprintf (stderr, "\nSEVERE ERROR: aborted (SIGABRT)!\n");
         fprintf (stderr,
-                 "              Most likely a fatal error in the infile or parmfile\n\n");
+                 "              Most likely the C library detected a corrupted heap.\n\n");
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGTRAP:
 #ifdef MPI
@@ -171,7 +184,7 @@ signalhandler (int sig)
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGBUS:
 #ifdef MPI
@@ -187,7 +200,7 @@ signalhandler (int sig)
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGXCPU:
 #ifdef MPI
@@ -199,7 +212,7 @@ signalhandler (int sig)
         fprintf (stderr, "              We didn' program in a time limit,\n");
         fprintf (stderr,
                  "              report this error to your system administrator, please.\n");
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGXFSZ:
 #ifdef MPI
@@ -212,7 +225,7 @@ signalhandler (int sig)
                  "              We didn't program in a file size limit,\n");
         fprintf (stderr,
                  "              report this error to your system administrator, please.\n");
-        exit (sig);
+        _exit (sig);
         //break;
 	////    case SIGUSR1:
 #ifdef MPI
@@ -241,7 +254,7 @@ signalhandler (int sig)
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGSEGV:
 #ifdef MPI
@@ -260,7 +273,7 @@ signalhandler (int sig)
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     case SIGILL:
 #ifdef MPI
@@ -275,16 +288,14 @@ signalhandler (int sig)
         fprintf (stderr,
                  "              Please report error with as much detail as possible to\n");
         fprintf (stderr, "              %s\n\n", MAINTAINER);
-        exit (sig);
+        _exit (sig);
         //break;
     default:
         break;
     }
 #ifndef WIN32
 #ifndef __MWERKS__
-#ifdef SIGIOT
-    signal (SIGIOT, signalhandler);
-#endif
+    /* SIGABRT deliberately not re-armed: see signalhandling() */
     signal (SIGTRAP, signalhandler);
     //    signal (SIGUSR1, signalhandler);
     signal (SIGBUS, signalhandler);
