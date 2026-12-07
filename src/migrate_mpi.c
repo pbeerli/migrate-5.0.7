@@ -342,6 +342,140 @@ compute_lpt_dispatch_order(long loci, data_fmt *data, world_fmt *world)
   return order;
 }
 
+/* ---- progress watchdog for the master's dispatch loop -------------------
+   The master spends a run blocked in one MPI_Recv waiting for any worker.
+   If a worker dies in a way that leaves its process alive -- a crash inside
+   a non-reentrant signal handler, say -- nothing is ever sent, nothing is
+   ever received, and the job sits there until its wall limit with no clue
+   in any log. On 2026-12-06 that cost three jobs 14-25 h on nine cores
+   each, and the only record of it anywhere was one glibc line on stderr.
+
+   So the master now polls instead of blocking, and complains when the whole
+   run has been silent for too long, naming the ranks that still owe a
+   locus and how long they have owed it. The threshold calibrates itself
+   against the longest silence seen so far (loci legitimately take hours and
+   nothing is sent while one runs), so it cannot cry wolf early in a run;
+   MIGRATE_WATCHDOG_QUIET overrides the 30 min floor. A warning is all it
+   does by default. Set MIGRATE_WATCHDOG_ABORT to a number of seconds to
+   have it bring the job down instead of letting it idle. */
+#define MIGRATE_WATCHDOG_FLOOR 1800.0   /* never warn before 30 min of silence */
+#define MIGRATE_WATCHDOG_SLACK 3.0      /* ... nor below 3x the longest gap yet */
+
+static double
+migrate_watchdog_env (const char *name, double fallback)
+{
+  const char *s = getenv (name);
+  char *end = NULL;
+  double v;
+  if (s == NULL || *s == '\0')
+    return fallback;
+  v = strtod (s, &end);
+  if (end == s || v <= 0.0)
+    return fallback;
+  return v;
+}
+
+/* seconds as something a human reads at a glance; not reentrant, but the
+   watchdog prints one line at a time from the master's own thread */
+static const char *
+migrate_watchdog_duration (double seconds)
+{
+  static char buf[64];
+  if (seconds < 120.0)
+    mysnprintf (buf, sizeof (buf), "%.0f seconds", seconds);
+  else if (seconds < 7200.0)
+    mysnprintf (buf, sizeof (buf), "%.0f minutes", seconds / 60.0);
+  else
+    mysnprintf (buf, sizeof (buf), "%.1f hours", seconds / 3600.0);
+  return buf;
+}
+
+static void
+migrate_watchdog_report (double silent, const long *wd_locus,
+                         const double *wd_since, long nnodes, double now)
+{
+  long n;
+  boolean any = FALSE;
+  fprintf (stderr,
+           "\n%i> WATCHDOG: no worker has sent anything for %s.\n",
+           myID, migrate_watchdog_duration (silent));
+  for (n = 1; n < nnodes; n++)
+    {
+      if (wd_locus[n] < 0)
+        continue;
+      any = TRUE;
+      fprintf (stderr, "%i>   node %li still owes locus %li, held for %s\n",
+               myID, n, wd_locus[n] + 1,
+               migrate_watchdog_duration (now - wd_since[n]));
+    }
+  if (!any)
+    fprintf (stderr, "%i>   no locus is outstanding; the master is in its "
+             "final collection round.\n", myID);
+  fprintf (stderr,
+           "%i>   A locus can legitimately run this long. If it cannot, the\n"
+           "%i>   node above has died without exiting: attach to it with\n"
+           "%i>   `srun --jobid=<id> --overlap -n1 gdb -p <pid> -batch -ex \"bt 30\"`.\n\n",
+           myID, myID, myID);
+  fflush (stderr);
+}
+
+/* Receive the next leadstr from any worker, watching for a stalled run.
+   Equivalent to the blocking MYMPIRECV it replaces, except that it reports
+   long silences and optionally aborts. */
+static void
+migrate_watchdog_recv (char *leadstr, MPI_Status *status,
+                       const long *wd_locus, const double *wd_since,
+                       long nnodes, double *longest_gap)
+{
+  const double start = MPI_Wtime ();
+  const double quiet = migrate_watchdog_env ("MIGRATE_WATCHDOG_QUIET",
+                                             MIGRATE_WATCHDOG_FLOOR);
+  const double hard  = migrate_watchdog_env ("MIGRATE_WATCHDOG_ABORT", 0.0);
+  double warn_at = MAX (quiet, MIGRATE_WATCHDOG_SLACK * (*longest_gap));
+  useconds_t poll_us = 0;      /* spin first: most waits here are microseconds */
+  long spins = 0;
+  int flag = 0;
+  double silent;
+
+  while (TRUE)
+    {
+      MPI_Iprobe ((MYINT) MPI_ANY_SOURCE, (MYINT) MPI_ANY_TAG, comm_world,
+                  &flag, status);
+      if (flag)
+        break;
+      /* Hot path: the dispatch loop handles thousands of short messages and
+         a sleep on every one of them would add latency to the whole run, so
+         spin for the first ~2000 probes and only then start sleeping. */
+      if (++spins > 2000)
+        {
+          usleep (poll_us == 0 ? (poll_us = 1000) : poll_us);
+          if (poll_us < 100000)
+            poll_us *= 2;
+        }
+      silent = MPI_Wtime () - start;
+      if (hard > 0.0 && silent > hard)
+        {
+          migrate_watchdog_report (silent, wd_locus, wd_since, nnodes,
+                                   MPI_Wtime ());
+          fprintf (stderr, "%i> WATCHDOG: MIGRATE_WATCHDOG_ABORT=%.0f s "
+                   "exceeded, aborting the job.\n", myID, hard);
+          fflush (stderr);
+          MPI_Abort (comm_world, 1);
+        }
+      if (silent > warn_at)
+        {
+          migrate_watchdog_report (silent, wd_locus, wd_since, nnodes,
+                                   MPI_Wtime ());
+          warn_at *= 2.0;      /* back off: one line, then 2x, 4x, ... */
+        }
+    }
+  silent = MPI_Wtime () - start;
+  if (silent > *longest_gap)
+    *longest_gap = silent;
+  MYMPIRECV (leadstr, SMALLBUFSIZE, MPI_CHAR, status->MPI_SOURCE,
+             status->MPI_TAG, comm_world, status);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 ///
 /// Controls all loci in the MPI implementation, uses a load balancing scheme and
@@ -366,6 +500,10 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
     long newsize;
     long *twolongs;
     long *dispatch_order;
+    long *wd_locus;              /* locus each node owes us, -1 if none */
+    double *wd_since;            /* when it was handed out */
+    double wd_longest_gap = 0.0; /* longest silence seen so far, for calibration */
+    long wd_n;
     char *savetempstr;
     char *tempstr;
     char *leadstr;
@@ -383,12 +521,18 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
     temp       = (float *) mycalloc(floattempstrsize, sizeof(float));
     twolongs[1]= 0;
     dispatch_order = compute_lpt_dispatch_order(loci, data, world);
+    wd_locus = (long *) mycalloc ((size_t) numcpu, sizeof (long));
+    wd_since = (double *) mycalloc ((size_t) numcpu, sizeof (double));
+    for (wd_n = 0; wd_n < numcpu; wd_n++)
+      wd_locus[wd_n] = -1;
 
     for (locus = 0; locus < minnodes; locus++)
       {
 	twolongs[0] = dispatch_order[locus];
 	ll = (int) (locus + 1);
 	MYMPIISEND(twolongs, TWO, MPI_LONG, ll, ll, comm_world, &irequests[numsent]);
+	wd_locus[locus + 1] = dispatch_order[locus];
+	wd_since[locus + 1] = MPI_Wtime ();
 	numsent++;
       }
     // waits until all minodes nodes received their message
@@ -401,8 +545,8 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
         while(!done)
 	  {
 	    memset(savetempstr,0,sizeof(char)*(size_t)(tempstrsize+1));
-	    MYMPIRECV (leadstr, SMALLBUFSIZE, MPI_CHAR, (MYINT) MPI_ANY_SOURCE, 
-		       (MYINT) MPI_ANY_TAG, comm_world, &status);
+	    migrate_watchdog_recv (leadstr, &status, wd_locus, wd_since,
+				   (long) numcpu, &wd_longest_gap);
 	    sender = status.MPI_SOURCE;
 	    tag = status.MPI_TAG;
 	    switch(leadstr[0])
@@ -461,6 +605,8 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
 		  }
 		done=TRUE;
 		++alldone;
+		if (sender > 0 && sender < numcpu)
+		  wd_locus[sender] = -1;   /* this node owes us nothing now */
 		//printff("%i> MASTER: locus %li, %li of %li finished \n",myID, locusdone,alldone,world->loci);
                 break;
 
@@ -519,6 +665,11 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
 	  {
             twolongs[0]=dispatch_order[numsent];
             MYMPISEND (twolongs, TWO, MPI_LONG, (MYINT) sender, (MYINT) numsent + 1, comm_world);
+	    if (sender > 0 && sender < numcpu)
+	      {
+		wd_locus[sender] = dispatch_order[numsent];
+		wd_since[sender] = MPI_Wtime ();
+	      }
             numsent++;
 	  }
         else
@@ -548,6 +699,8 @@ mpi_runloci_master (long loci, int *who, world_fmt *world, option_fmt * options,
     myfree(leadstr);
     myfree(temp);
     myfree(dispatch_order);
+    myfree(wd_locus);
+    myfree(wd_since);
 }
 
 
