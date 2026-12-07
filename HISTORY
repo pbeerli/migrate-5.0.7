@@ -12,6 +12,16 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 7   Migrate 6.1.131 Ported from 7.0.154: fixed a heap overflow in the genealogy update that
+             aborted long runs with "double free or corruption". The stack of
+             findbordernodes() was grown one element short, so a tree that needed
+             more than 100 pending nodes (seen with 299 dated influenza tips in
+             one population) wrote past it. A rank that aborted this way also
+             hung its MPI run for ever: the signal handler left through exit(),
+             and SIGABRT was reported as an infile problem. It now uses _exit()
+             and no longer catches SIGABRT, and the MPI master names the nodes
+             that still owe a locus after a long silence [Peter Beerli].
+
 December 5   Migrate 6.1.130 Ported from 7.0.153: the thermodynamic-integration
              column of the bayes-allfile no longer integrates over
              options->averageheat[], an array that is allocated and never written

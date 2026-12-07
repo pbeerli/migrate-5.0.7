@@ -130,7 +130,7 @@ void findbordernodes_recursive (node * theNode, proposal_fmt * proposal, long po
                  long gte);
 void add_node_border(node *tmp, node ***bordernodes,long *bordernum, long *allocsize);
 boolean is_in_bracket(node *tmp, node*back, MYREAL thetime, long pop);
-void increase_stack(node ***stack, long *allocsize,  long newallocsize);
+void increase_stack(node ***stack, long *allocsize,  long index);
 void free_timevector_new (timelist_fmt * timevector);
 
 
@@ -1328,12 +1328,20 @@ boolean is_in_bracket(node *tmp, node*back, MYREAL thetime, long pop)
     return FALSE;
 }
 
-void increase_stack(node ***stack, long *allocsize,  long newallocsize)
+/// makes sure that (*stack)[index] can be written. The callers pass the
+/// index they are about to write; growing to exactly that many elements was
+/// one short and let findbordernodes() write past the block on trees that
+/// need more than HUNDRED pending nodes.
+void increase_stack(node ***stack, long *allocsize,  long index)
 {
-  if (newallocsize < *allocsize)
+  long newallocsize;
+  if (index < *allocsize)
     return;
-  *stack = (node **) myrealloc(*stack, sizeof(node **) * (size_t) newallocsize);
-  memset(*stack + *allocsize, 0, sizeof(node **) * (size_t) (newallocsize - *allocsize));
+  newallocsize = 2 * (*allocsize);
+  if (newallocsize < index + 1)
+    newallocsize = index + 1;
+  *stack = (node **) myrealloc(*stack, sizeof(node *) * (size_t) newallocsize);
+  memset(*stack + *allocsize, 0, sizeof(node *) * (size_t) (newallocsize - *allocsize));
   *allocsize = newallocsize;
 }
 
