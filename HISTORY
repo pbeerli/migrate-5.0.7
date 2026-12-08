@@ -12,6 +12,16 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 8   Migrate 6.1.132 Ported from 7.0.155: The joint combination is faster with skyline=PARAM: each
+             proposal read the segment terms from every genealogy's full record,
+             which made it memory-bound; the terms now come from compact columns
+             (same values, Joint estimates unchanged; 24 segments on 20 MPI
+             workers: 89 to 55 min). The crossing-time integration of the joint
+             is on automatically when a split's S prior is narrow (maximum at
+             most 0.05 x the D maximum); MIGRATE_JC_RB=1 or 0 forces it on or
+             off. heating=TUNE reports a low swap rate as a short note: swapping
+             is not needed for the marginal likelihoods [Peter Beerli].
+
 December 7   Migrate 6.1.131 Ported from 7.0.154: fixed a heap overflow in the genealogy update that
              aborted long runs with "double free or corruption". The stack of
              findbordernodes() was grown one element short, so a tree that needed
