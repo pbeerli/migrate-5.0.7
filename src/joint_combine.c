@@ -3381,6 +3381,9 @@ typedef struct
   long *ax, na;    /* the active rows (skipping negligible genealogies) */
   double sin, m0;  /* the inactive rows: sum exp(cur - m0) at the last refresh */
   double *h;       /* per split: bandwidth of the split-time smoothing (0: none) */
+  double *fa, *fb; /* fast units (jc_local_fast()): per unit u its two row
+                      statistics as columns, fa[u * n + row] */
+  double *imu, *lmu; /* n: 1 / mu and log mu of each row */
 } jc_locus;
 
 /* Smoothing of the split-time terms (MIGRATE_JC_SMOOTH=FLOOR or KERNEL; off
@@ -3637,6 +3640,22 @@ jc_pop_seg_term (const jc_layout *ly, const double *st, long pop, long sg, doubl
   return jc_pop_seg_term_dA (ly, st, pop, sg, v, g, mu, 0.0);
 }
 
+/* the sharp-split change of segment sg's integral of pop: its own function,
+   so that the large arrays are not on the stack of every segment term (the
+   stack probes cost 4% of the joint, 2026-12-08) */
+static double __attribute__ ((noinline))
+jc_seg_sharp_dA (const jc_layout *ly, const double *st, long pop, long sg, const double *phi)
+{
+  double c[64], gp[64], dK[JC_SHMAX], dS[JC_SHMAX];
+  long k, p;
+  for (k = 0; k < ly->nsplit; k++)
+    c[k] = phi[ly->split_pmu[k]];
+  for (p = 0; p < ly->numpop; p++)
+    gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
+  jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
+  return dK[sg * ly->numpop + pop];
+}
+
 /* the segment term of the joint (full term and units): a growing daughter
    or ancestor with skyline multipliers (sharp_pu) on the row with the
    crossings at D, as jc_pop_term_phi() */
@@ -3646,18 +3665,8 @@ jc_pop_seg_term_phi (const jc_layout *ly, const double *st, long pop, long sg, c
   const long s = ly->pop_slot[pop];
   const double g = s >= 0 ? phi[ly->slot_param[s]] : 0.0;
   const double v = phi[ly->rep[pop]] * (sg ? phi[JC_TAU (ly, ly->sky_j[pop], sg)] : 1.0);
-  double dA = 0.0;
-  if (ly->sharp && ly->sharp_pu[pop] && st[ly->off_R] == 0.0)
-    {
-      double c[64], gp[64], dK[JC_SHMAX], dS[JC_SHMAX];
-      long k, p;
-      for (k = 0; k < ly->nsplit; k++)
-        c[k] = phi[ly->split_pmu[k]];
-      for (p = 0; p < ly->numpop; p++)
-        gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
-      dA = dK[sg * ly->numpop + pop];
-    }
+  const double dA = (ly->sharp && ly->sharp_pu[pop] && st[ly->off_R] == 0.0)
+    ? jc_seg_sharp_dA (ly, st, pop, sg, phi) : 0.0;
   return jc_pop_seg_term_dA (ly, st, pop, sg, v, g, mu, dA);
 }
 
@@ -6982,12 +6991,17 @@ typedef struct
   long tmin, tmax;
   double lognz;   /* log of the prior mass the normalizers integrate (no-event row) */
   double nunres;  /* genealogies whose growth integral the grid does not resolve */
+  boolean *fast;  /* per unit: evaluated from the columns fa, fb (jc_local_fast()) */
+  boolean anyfast;
 } jc_local;
 
+static double jc_fastmaxdiff_, jc_fastn_;
 static void
 jc_local_free (jc_local *J)
 {
   long l;
+  if (getenv ("MIGRATE_JC_FASTCHECK") != NULL && jc_fastn_ > 0.0)
+    fprintf (stderr, "JCFASTCHECK: %.0f fast terms, largest relative difference %.3g\n", jc_fastn_, jc_fastmaxdiff_);
   for (l = 0; l < J->nl; l++)
     {
       myfree (J->L[l].st);
@@ -6999,7 +7013,12 @@ jc_local_free (jc_local *J)
       myfree (J->L[l].logz);
       myfree (J->L[l].unit);
       myfree (J->L[l].h);
+      myfree (J->L[l].fa);
+      myfree (J->L[l].fb);
+      myfree (J->L[l].imu);
+      myfree (J->L[l].lmu);
     }
+  myfree (J->fast);
   jc_hcur = NULL;
   myfree (J->L);
   myfree (J->newunit);
@@ -7114,6 +7133,115 @@ jc_lterm_active (const jc_locus *Ll, const double *v)
   if (Ll->sin > 0.0)
     s += Ll->sin * exp (Ll->m0 - mx);
   return jc_lterm_floor (mx + log (s));
+}
+
+static boolean jc_fastcheck = FALSE;   /* MIGRATE_JC_FASTCHECK: compare every fast term */
+#define jc_fastmaxdiff jc_fastmaxdiff_
+#define jc_fastn jc_fastn_
+
+/* Fast units (A3, 2026-12-08): a skyline segment term of a population
+   without growth or sharp-split adjustment, c (LOG2 - log (mu v)) - K /
+   (mu v), and of a migration entry, m log x - x S / mu, read two row
+   statistics each. A proposal evaluates its units on every genealogy; read
+   from the full rows (nrow doubles each, tens of MB per locus) this was
+   memory-bound (about 130 ns per genealogy on the HPC workers, 5 ms per
+   proposal at 30000 genealogies). The columns fa, fb (per unit, all rows
+   in a row) and the rows' 1 / mu, log mu make it a stream, and log v, 1 / v
+   are computed once per proposal. The same mathematics; the terms agree
+   with jc_unit_term() to rounding (MIGRATE_JC_FASTCHECK=1 compares every
+   one). MIGRATE_JC_FAST=0 turns it off. */
+static boolean
+jc_unit_fast (const jc_layout *ly, const jc_units *U, long u)
+{
+  const long i = U->idx[u];
+  if (U->kind[u] == JC_U_POPSEG)
+    return ly->off_sA[i] < 0 && !(ly->sharp && ly->sharp_pu[i]);
+  return U->kind[u] == JC_U_MIGSEG;
+}
+
+static void
+jc_local_fast (jc_local *J)
+{
+  const jc_layout *ly = &J->ly;
+  const long nu = J->U.n;
+  const char *e = getenv ("MIGRATE_JC_FAST");
+  long u, l, s;
+  J->fast = (boolean *) mycalloc ((size_t) (nu > 0 ? nu : 1), sizeof (boolean));
+  J->anyfast = FALSE;
+  jc_fastcheck = getenv ("MIGRATE_JC_FASTCHECK") != NULL;
+  if (e != NULL && atol (e) == 0)
+    return;
+  for (u = 0; u < nu; u++)
+    if (jc_unit_fast (ly, &J->U, u))
+      J->fast[u] = J->anyfast = TRUE;
+  if (!J->anyfast)
+    return;
+  for (l = 0; l < J->nl; l++)
+    {
+      jc_locus *Ll = &J->L[l];
+      const long n = Ll->n;
+      Ll->fa = (double *) mycalloc ((size_t) (nu * n + 1), sizeof (double));
+      Ll->fb = (double *) mycalloc ((size_t) (nu * n + 1), sizeof (double));
+      Ll->imu = (double *) mycalloc ((size_t) (n + 1), sizeof (double));
+      Ll->lmu = (double *) mycalloc ((size_t) (n + 1), sizeof (double));
+      for (s = 0; s < n; s++)
+        {
+          const double *st = Ll->st + s * ly->nrow;
+          Ll->imu[s] = 1.0 / st[ly->off_mu];
+          Ll->lmu[s] = log (st[ly->off_mu]);
+          for (u = 0; u < nu; u++)
+            {
+              if (!J->fast[u])
+                continue;
+              const long i = J->U.idx[u], sg = J->U.sg[u];
+              if (J->U.kind[u] == JC_U_POPSEG)
+                {
+                  Ll->fa[u * n + s] = st[ly->off_sc + sg * ly->numpop + i];
+                  Ll->fb[u * n + s] = st[ly->off_sK + sg * ly->numpop + i];
+                }
+              else
+                {
+                  long from, to;
+                  m2mm (i, ly->numpop, &from, &to);
+                  Ll->fa[u * n + s] = ly->mslot[i] >= 0 ? st[ly->off_sm + sg * ly->nmig + ly->mslot[i]] : 0.0;
+                  Ll->fb[u * n + s] = st[ly->off_sS + sg * ly->numpop + to];
+                }
+            }
+        }
+    }
+}
+
+/* per proposal: the value of fast unit u at phi, as log v (or log x) and
+   1 / v (or x); FALSE: minus infinity on every row */
+static boolean
+jc_fast_const (const jc_layout *ly, const jc_units *U, long u, const double *phi, double *a, double *b)
+{
+  const long i = U->idx[u], sg = U->sg[u];
+  if (U->kind[u] == JC_U_POPSEG)
+    {
+      const double v = phi[ly->rep[i]] * (sg ? phi[JC_TAU (ly, ly->sky_j[i], sg)] : 1.0);
+      if (v <= 0.0)
+        return FALSE;
+      *a = log (v);
+      *b = 1.0 / v;
+      return TRUE;
+    }
+  const double x = jc_rate (ly, phi, i) * (sg ? phi[JC_TAU (ly, ly->sky_j[i], sg)] : 1.0);
+  if (x <= 0.0)
+    return FALSE;
+  *a = log (x);
+  *b = x;
+  return TRUE;
+}
+
+/* fast unit u on row s of locus Ll from the per-proposal constants */
+static inline double
+jc_fast_term (const jc_locus *Ll, int kind, long u, long s, double a, double b)
+{
+  const double fa = Ll->fa[u * Ll->n + s], fb = Ll->fb[u * Ll->n + s];
+  if (kind == JC_U_POPSEG)
+    return fa * (LOG2 - Ll->lmu[s] - a) - fb * Ll->imu[s] * b;
+  return (fa > 0.0 ? fa * a : 0.0) - b * fb * Ll->imu[s];
 }
 
 /* the log Z cache entry of row sidx of locus L (NULL: none) */
@@ -7471,6 +7599,7 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
   }
   myfree (tgrid); myfree (tpri); myfree (tgrid_s); myfree (tpri_s); myfree (gpri);
   jc_divquad_free (&dq);
+  jc_local_fast (J);
   return total;
 }
 
@@ -7566,6 +7695,10 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
   const long *dep = nd > 0 ? J->U.dep[p] : NULL;
   long l, sidx, k, u;
   long *map = (long *) mycalloc ((size_t) (nu > 0 ? nu : 1), sizeof (long));
+  boolean *fk = (boolean *) mycalloc ((size_t) (nd + 1), sizeof (boolean));
+  boolean *fok = (boolean *) mycalloc ((size_t) (nd + 1), sizeof (boolean));
+  double *fa_ = (double *) mycalloc ((size_t) (nd + 1), sizeof (double));
+  double *fb_ = (double *) mycalloc ((size_t) (nd + 1), sizeof (double));
   for (u = 0; u < nu; u++)
     map[u] = -1;
   for (k = 0; k < nd; k++)
@@ -7580,6 +7713,12 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
       const double keep = phi[p];
       long q;
       phi[p] = x;
+      for (k = 0; k < nd && J->anyfast; k++)
+        {   /* fast units: their per-proposal constants */
+          fk[k] = J->fast[dep[k]] && Ll->fa != NULL;
+          if (fk[k])
+            fok[k] = jc_fast_const (&J->ly, &J->U, dep[k], phi, &fa_[k], &fb_[k]);
+        }
       for (q = 0; q < Ll->na; q++)
         {
           sidx = Ll->ax[q];
@@ -7588,7 +7727,22 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
           double *nws = nw + sidx * nd;
           double v = 0.0;
           for (k = 0; k < nd; k++)
-            nws[k] = jc_unit_term (&J->ly, &J->U, dep[k], st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
+            {
+              if (J->anyfast && fk[k])
+                {
+                  nws[k] = fok[k] ? jc_fast_term (Ll, J->U.kind[dep[k]], dep[k], sidx, fa_[k], fb_[k]) : -HUGE_VAL;
+                  if (jc_fastcheck)
+                    {
+                      const double ref = jc_unit_term (&J->ly, &J->U, dep[k], st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
+                      const double dd = fabs (nws[k] - ref) / (1.0 + fabs (ref));
+                      if (!(dd <= jc_fastmaxdiff) && !(ref == nws[k]))
+                        jc_fastmaxdiff = isnan (dd) ? HUGE_VAL : dd;
+                      jc_fastn++;
+                    }
+                }
+              else
+                nws[k] = jc_unit_term (&J->ly, &J->U, dep[k], st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
+            }
           if (nu > J->incr)
             {   /* many terms: the difference, unless a term is (near) a
                    sentinel or minus infinity, where it would swallow the rest */
@@ -7613,6 +7767,10 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
       delta += J->newlterm[l] - J->lterm[l];
     }
   myfree (map);
+  myfree (fk);
+  myfree (fok);
+  myfree (fa_);
+  myfree (fb_);
   return delta;
 }
 
@@ -7888,10 +8046,19 @@ jc_worker_service (world_fmt *world, long part)
   vals[0] = J.nl ? (double) J.tmin : HUGE_VAL;
   vals[1] = J.nl ? -(double) J.tmax : HUGE_VAL;
   MPI_Reduce (vals, dummy, 2, MPI_DOUBLE, MPI_MIN, 0, comm);
+  /* MIGRATE_JC_TIMING=1: per worker, the time spent waiting for the next
+     packet, computing proposals and in the reduce (stderr at the end) */
+  const boolean timing = getenv ("MIGRATE_JC_TIMING") != NULL;
+  double tw = 0.0, tc = 0.0, tr = 0.0, t0 = 0.0, t1;
+  long nstep = 0;
   for (;;)
     {
       /* pkt: op, accept the previous proposal, parameter, value */
+      if (timing)
+        t0 = MPI_Wtime ();
       MPI_Bcast (pkt, 4, MPI_DOUBLE, 0, comm);
+      if (timing)
+        tw += MPI_Wtime () - t0;
       if (pkt[1] > 0.5 && pending_p >= 0)
         {
           jc_local_accept (&J);
@@ -7932,8 +8099,31 @@ jc_worker_service (world_fmt *world, long part)
         }
       pending_p = (long) pkt[2];
       pending_x = pkt[3];
+      if (timing)
+        t0 = MPI_Wtime ();
       double d = jc_local_propose (&J, phi, pending_p, pending_x), dd = 0.0;
+      if (timing)
+        {
+          t1 = MPI_Wtime ();
+          tc += t1 - t0;
+          t0 = t1;
+          nstep++;
+        }
       MPI_Reduce (&d, &dd, 1, MPI_DOUBLE, MPI_SUM, 0, comm);
+      if (timing)
+        tr += MPI_Wtime () - t0;
+    }
+  if (timing)
+    {
+      double rows = 0.0, act = 0.0;
+      for (i = 0; i < J.nl; i++)
+        {
+          rows += (double) J.L[i].n;
+          act += (double) J.L[i].na;
+        }
+      fprintf (stderr, "JCTIME worker %d part %ld: loci %ld rows %.0f active %.0f steps %ld"
+               " wait %.2f s compute %.2f s reduce %.2f s (%.1f us/step)\n",
+               myID, part, J.nl, rows, act, nstep, tw, tc, tr, nstep > 0 ? 1e6 * tc / (double) nstep : 0.0);
     }
   jc_local_free (&J);
   myfree (pending_phi);
@@ -7942,6 +8132,16 @@ jc_worker_service (world_fmt *world, long part)
   MPI_Comm_free (&comm);
 }
 #endif
+
+/* MIGRATE_JC_TIMING=1: time spent in the joint's proposals (stderr) */
+static boolean
+jc_timing (void)
+{
+  static int on = -1;
+  if (on < 0)
+    on = getenv ("MIGRATE_JC_TIMING") != NULL;
+  return on;
+}
 
 /* ------------------------------------------------------- master sampler */
 
@@ -7959,6 +8159,8 @@ typedef struct
   double logF;   /* sum_l log f_l at the current phi (f_l: the mean over genealogies) */
   double lognz;  /* sum over loci of the log prior mass of the normalizers */
   boolean accept_prev;
+  long nstep;    /* MIGRATE_JC_TIMING: single-site steps and their wall time */
+  double tstep;
 } jc_eval;
 
 static void
@@ -8074,13 +8276,26 @@ jc_eval_step (jc_eval *E, double *phi, boolean accept_prev, long p, double x)
   if (E->mpi)
     {
       double pkt[4] = { JC_OP_STEP, accept_prev ? 1.0 : 0.0, (double) p, x }, d = 0.0, dd = 0.0;
+      const double t0 = MPI_Wtime ();
       MPI_Bcast (pkt, 4, MPI_DOUBLE, 0, E->comm);
       MPI_Reduce (&d, &dd, 1, MPI_DOUBLE, MPI_SUM, 0, E->comm);
+      E->tstep += MPI_Wtime () - t0;
+      E->nstep++;
       return dd;
     }
 #endif
   if (accept_prev)
     jc_local_accept (&E->local);
+  if (jc_timing ())
+    {
+      struct timespec a, b;
+      clock_gettime (CLOCK_MONOTONIC, &a);
+      const double d = jc_local_propose (&E->local, phi, p, x);
+      clock_gettime (CLOCK_MONOTONIC, &b);
+      E->tstep += (double) (b.tv_sec - a.tv_sec) + 1e-9 * (double) (b.tv_nsec - a.tv_nsec);
+      E->nstep++;
+      return d;
+    }
   return jc_local_propose (&E->local, phi, p, x);
 }
 
@@ -8158,6 +8373,9 @@ jc_eval_end (jc_eval *E, boolean accept_prev)
   if (E->mpi)
     {
       double pkt[4] = { JC_OP_END, accept_prev ? 1.0 : 0.0, 0.0, 0.0 };
+      if (jc_timing ())
+        fprintf (stderr, "JCTIME master: steps %ld in %.2f s (%.1f us/step)\n", E->nstep, E->tstep,
+                 E->nstep > 0 ? 1e6 * E->tstep / (double) E->nstep : 0.0);
       MPI_Bcast (pkt, 4, MPI_DOUBLE, 0, E->comm);
       MPI_Comm_free (&E->comm);
       return;
@@ -8165,6 +8383,16 @@ jc_eval_end (jc_eval *E, boolean accept_prev)
 #endif
   if (accept_prev)
     jc_local_accept (&E->local);
+  if (jc_timing () && E->nstep > 0)
+    {
+      double rows = 0.0;
+      long l;
+      for (l = 0; l < E->local.nl; l++)
+        rows += (double) E->local.L[l].n;
+      fprintf (stderr, "JCTIME serial: loci %ld rows %.0f steps %ld in %.2f s (%.1f us/step, %.1f ns/row)\n",
+               E->local.nl, rows, E->nstep, E->tstep, 1e6 * E->tstep / (double) E->nstep,
+               rows > 0 ? 1e9 * E->tstep / (double) E->nstep / rows : 0.0);
+    }
   jc_local_free (&E->local);
 }
 
