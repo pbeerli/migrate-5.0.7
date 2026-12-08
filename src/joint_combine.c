@@ -328,12 +328,51 @@ jc_layout_free (jc_layout *ly)
 static boolean jc_nodiv = FALSE;   /* jc_log_normalizer() without the divergence blocks (sharp splits) */
 static boolean jc_rb_normal = TRUE;   /* integrated crossing: normal split times (else exponential) */
 
-/* experimental: integrate the crossing time (MIGRATE_JC_RB=1) */
-static boolean
+/* integrated crossing time: on for a split whose S prior is narrow against
+   its D prior (S max <= JC_RB_REL x D max). The 2026-11-19 coverage studies
+   (twopop-div-sbc): with S max/D max = 0.005 it removes the dropped runs and
+   lifts Joint S coverage (95%) from 0.80 to 0.96 with the slide move; with
+   0.25 it changes nothing and costs about 3x. MIGRATE_JC_RB=1 turns it on
+   for every split, MIGRATE_JC_RB=0 off. Returns 1 (on), 0 (off) or -1
+   (automatic). */
+#define JC_RB_REL 0.05
+static int
 jc_rb_mode (void)
 {
   const char *e = getenv ("MIGRATE_JC_RB");
-  return e != NULL && atol (e) != 0;
+  if (e == NULL || *e == '\0')
+    return -1;
+  return atol (e) != 0;
+}
+
+/* which splits integrate their crossing time (ly->rb_ok, ly->rb): normal or
+   exponential split times, no Mittag-Leffler, growth slots or more than
+   JC_RBMAXSKY skyline entries; not for a fixed D or for an ancestor that is
+   itself a daughter (its own split terms would depend on the crossing). With
+   automatic, only a normal split whose S prior is narrow against D. */
+static void
+jc_rb_choose (jc_layout *ly, world_fmt *world, boolean automatic)
+{
+  long s, q;
+  if (!(ly->nsplit > 0 && !ly->ml && ly->nslot == 0 && ly->nfree <= JC_RBMAXSKY
+        && (world->species_model_dist == NORMAL_DIST || world->species_model_dist == EXP_DIST)))
+    return;
+  for (s = 0; s < ly->nsplit; s++)
+    {
+      ly->rb_ok[s] = ly->mhi[s] > ly->mlo[s];
+      if (automatic)
+        {
+          const double smax = ly->split_psig[s] >= 0 ? world->bayes->maxparam[ly->split_psig[s]]
+            : ly->split_sfix[s];
+          if (world->species_model_dist != NORMAL_DIST || !(smax <= JC_RB_REL * ly->mhi[s]))
+            ly->rb_ok[s] = FALSE;
+        }
+      for (q = 0; q < ly->nsplit; q++)
+        if (ly->split_to[q] == ly->split_from[s])
+          ly->rb_ok[s] = FALSE;
+      if (ly->rb_ok[s])
+        ly->rb = TRUE;
+    }
 }
 
 /* mutation=ESTIMATE estimates one rate for all loci. The joint treats it as
@@ -673,20 +712,12 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
       ly->split_from[s] = sp->from;
       ly->split_b1[s] = sp->max;
     }
-  if (jc_rb_mode () && ly->nsplit > 0 && !ly->ml && ly->nslot == 0 && ly->nfree <= JC_RBMAXSKY
-      && (world->species_model_dist == NORMAL_DIST || world->species_model_dist == EXP_DIST))
-    {
-      long q;
-      for (s = 0; s < ly->nsplit; s++)
-        {
-          ly->rb_ok[s] = ly->mhi[s] > ly->mlo[s];   /* not for a fixed D */
-          for (q = 0; q < ly->nsplit; q++)
-            if (ly->split_to[q] == ly->split_from[s])
-              ly->rb_ok[s] = FALSE;
-          if (ly->rb_ok[s])
-            ly->rb = TRUE;
-        }
-    }
+  /* MIGRATE_JC_RB=1 before the sharp splits (as before 7.0.155); the
+     automatic choice after them, so that sharp splits keep their own
+     treatment */
+  const int rbmode = jc_rb_mode ();
+  if (rbmode > 0)
+    jc_rb_choose (ly, world, FALSE);
   /* sharp splits (docs/joint_split_rb_design.md, "Sharp splits"): S fixed at
      or bounded near 0 (splitstd=0), every lineage crosses at D. A
      genealogy's split terms are then point masses; all crossings of a split
@@ -757,6 +788,8 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
               }
         }
     }
+  if (rbmode < 0 && !ly->sharp)
+    jc_rb_choose (ly, world, TRUE);
   ly->mlgate_k = (long *) mycalloc ((size_t) (numpop + 1), sizeof (long));
   for (p = 0; p < numpop; p++)
     ly->mlgate_k[p] = -1;
