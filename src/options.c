@@ -6183,10 +6183,28 @@ validate_skyline_prerequisites (option_fmt * options)
 /// (Gauss-Laguerre, as the menu's "Regional rates" entry); called once after
 /// the parmfile is read, before the options go to the MPI workers (they get
 /// the explicit values)
+/* number of values read from explicit rates=N: ... and prob-rates=N: ...
+   lines (-1: none); checked against each other below */
+static long parsed_rrate_count = -1;
+static long parsed_probcat_count = -1;
+
 void
 resolve_gamma_rate_categories (option_fmt * options)
 {
   char alpha_text[LINESIZE];
+  /* explicit lists must agree: set_siterates() reads rcategs entries of
+     both (rates=3: ... with a missing or unreadable prob-rates= read past
+     the one default probability, found 2026-12-08) */
+  if (!options->rcategs_auto_pending && options->rcategs > 1
+      && (parsed_rrate_count != options->rcategs || parsed_probcat_count != options->rcategs))
+    {
+      usererror ("rates= and prob-rates= must both list %li values (rates=%li: r1 ... and "
+                 "prob-rates=%li: p1 ...); read %li rates and %li probabilities\n",
+                 options->rcategs, options->rcategs, options->rcategs,
+                 parsed_rrate_count < 0 ? 0 : parsed_rrate_count,
+                 parsed_probcat_count < 0 ? 0 : parsed_probcat_count);
+      return;
+    }
   if (!options->rcategs_auto_pending)
     return;
   if (options->rcategs_auto_scheme == RCATEGS_SCHEME_NONE)
@@ -6501,11 +6519,13 @@ numbercheck (option_fmt * options, char *var, char *value)
             z = 0;
             while (temp != NULL)
             {
-                if (z > options->rcategs)
-                    usererror ("check parmfile-option  rates, missing rate\n");
+                if (z >= options->rcategs)
+                    usererror ("check parmfile-option rates=%li: more than %li rates given\n",
+                               options->rcategs, options->rcategs);
                 options->rrate[z++] = atof (temp);
                 temp = strtok (NULL, " ,;\n");
             }
+            parsed_rrate_count = z;
         }
         break;
     case 15:   /* probabilities for each rate category */
@@ -6524,12 +6544,13 @@ numbercheck (option_fmt * options, char *var, char *value)
             z = 0;
             while (temp != NULL)
             {
-                if (z > options->rcategs)
-                    usererror
-                    ("check parmfile prob-rates, missing rate probability\n");
+                if (z >= options->rcategs)
+                    usererror ("check parmfile-option prob-rates=%li: more than %li probabilities given\n",
+                               options->rcategs, options->rcategs);
                 options->probcat[z++] = atof (temp);
                 temp = strtok (NULL, " ,;\n");
             }
+            parsed_probcat_count = z;
             options->rcategs_auto_scheme = RCATEGS_SCHEME_NONE;
         }
         else if (matches_keyword_ci (value, "laguerre") || matches_keyword_ci (value, "equal"))
