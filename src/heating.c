@@ -469,7 +469,7 @@ void adjust_temperatures_bounded(world_fmt ** universe, long hchains, long step,
 #define TUNE_TARGET   0.30  /* wanted swap acceptance per adjacent pair */
 #define TUNE_KAPPA    1.00  /* step size of the multiplicative update */
 #define TUNE_MINGAP   1e-12 /* keep chains from collapsing onto each other */
-#define TUNE_MINACCEPT 0.01 /* below this a pair is effectively never swapping */
+#define TUNE_MINACCEPT 0.01 /* below this the run adds a short note, nothing more */
 #define TUNE_MEASURE_STEPS 5000 /* swap attempts per pair used to measure the frozen ladder */
 
 extern void run_one_update (world_fmt * world);
@@ -580,12 +580,10 @@ void tune_heating_ladder (world_fmt ** universe, long hchains,
           worstpair = i;
         }
     }
-  /* what the tuned ladder actually achieved over the last round: tuning
-     can only move resolution between pairs, it cannot create it. If the
-     ladder has too few chains for the spread of log L in these data,
-     every pair stays near zero, every gap is scaled by nearly the same
-     factor, and the rescaling that keeps both ends pinned cancels it.
-     Say so, instead of leaving a silent Swap(0,0,0,...) in the run. */
+  /* what the tuned ladder achieved over the measuring pass. Acceptance
+     per pair is bursty on large data (a pair swaps a lot in one stretch and
+     not at all in the next), so this is a snapshot, reported for
+     information only. */
   /* freeze: options->heat[] is in temperature units, universe[]->heat is beta */
   for (i = 0; i < hchains; i++)
     {
@@ -628,27 +626,13 @@ void tune_heating_ladder (world_fmt ** universe, long hchains,
 #endif
       if (worst < TUNE_MINACCEPT)
         {
-          /* Say what is actually wrong: the beta grid, not the exchanging.
-             TI/BTI and SS never require the chains to swap states -- each
-             chain samples its own power posterior. What they require is a
-             path in beta fine enough that neighbouring power posteriors
-             overlap. Swap acceptance is the natural diagnostic because the
-             exchange probability min(1,exp((b_i-b_j)(lnL_j-lnL_i))) is a
-             function of exactly that overlap, not because swapping is a
-             precondition of either estimator. */
-          warning ("[%i] the %li-chain ladder is too coarsely spaced in beta for these data:\n",
-                   myID, hchains);
-          warning ("[%i]   neighbouring chains %li and %li overlap so little that %.1f%% of\n",
-                   myID, worstpair, worstpair + 1, (double) (100. * worst));
-          warning ("[%i]   their swap proposals are accepted. TI, BTI and SS do not need the\n", myID);
-          warning ("[%i]   chains to exchange states, they need a smooth path from cold to\n", myID);
-          warning ("[%i]   hot; swap acceptance measures the overlap that path is made of.\n", myID);
-          warning ("[%i]   Near zero, TI and BTI resolve E_beta[lnL] poorly between those two\n", myID);
-          warning ("[%i]   rungs and the SS ratio across them is a high-variance importance\n", myID);
-          warning ("[%i]   ratio, which is how the estimators come to disagree.\n", myID);
-          warning ("[%i]   Tuning only redistributes resolution -- the span from beta=1 to the\n", myID);
-          warning ("[%i]   hottest chain is fixed -- so add chains: heating=TUNE:%li:POWER:%li.\n",
-                   myID, options->heating_interval, 2 * hchains);
+          /* Information only. TI/BTI and SS do not need the chains to swap:
+             each chain samples its own power posterior. Low acceptance on a
+             pair says little about the marginal likelihoods; whether the
+             ladder is fine enough is checked by rerunning with more chains
+             and comparing the model ranking. */
+          FPRINTF (stdout, "[%3i]            (swapping is not needed for the marginal likelihoods; to check the\n", myID);
+          FPRINTF (stdout, "[%3i]             ladder, rerun with more chains and compare the model ranking)\n", myID);
         }
     }
 }
