@@ -7379,8 +7379,8 @@ numbercheck (option_fmt * options, char *var, char *value)
 	      options->eventbinsize = (float) atof(tmp);
 	      strncpy (options->mighistfilename, value, 255);
 	    }
-	  else
-	    {
+	  else if (tmp != NULL)
+	    {   /* mig-histogram=ALL alone keeps the default bin size and file */
 	      strncpy (options->mighistfilename, tmp, 255);
 	    }
 	}
