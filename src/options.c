@@ -1246,12 +1246,19 @@ print_options (FILE * file, world_fmt * world, option_fmt * options,
 
 	  }
 	is_priorkind(ptr, priorkind);
+	/* the table's 10-character columns: parm_number() writes small
+	   values as %.10g, which the column cut to "9.99999974" for 1e-5 */
+#define PRIOR_COLUMN(t, x) mysnprintf ((t), LINESIZE, ((x) != 0.0 && fabs (x) < 1e-4) ? "%.4e " : "%f ", (double) (x))
+	PRIOR_COLUMN (mytext1, ptr->min);
+	PRIOR_COLUMN (mytext2, ptr->mean);
+	PRIOR_COLUMN (mytext3, ptr->max);
+#undef PRIOR_COLUMN
 	fprintf (file, "%s %15s %10.10s %10.10s %10.10s %10.10s %7.7s %5.5f\n",
 		 s,
 		 priorkind,
-		 show_priormin(mytext1, ptr),
-		 show_priormean(mytext2, ptr),
-		 show_priormax(mytext3, ptr),
+		 mytext1,
+		 mytext2,
+		 mytext3,
 		 show_priordelta(mytext4, ptr),
 		 show_priorbins(mytext5,ptr),
 		 (world->options->choices[1]-world->options->choices[0])/numparam
@@ -5212,12 +5219,12 @@ static void set_skyline_prior(char *value, option_fmt *options)
 void set_bayes_options(char *value, option_fmt *options)
 {
   //prior_fmt *last;
-  float mini;
-  float maxi;
-  float meani;
-  float alpha;
-  float std;
-  float delta;
+  double mini;
+  double maxi;
+  double meani;
+  double alpha;
+  double std;
+  double delta;
   int ptype;
   //long key = 0;
   long from = -1;
@@ -5391,11 +5398,11 @@ void set_bayes_options(char *value, option_fmt *options)
     {
     case 'L'/*loguniformprior: min max delta (delta on log scale)*/:
       delta = 1.0;
-      sscanf(valueptr,"%s%f%f%f", priortype, &mini, &maxi, &delta);
+      sscanf(valueptr,"%s%lf%lf%lf", priortype, &mini, &maxi, &delta);
       if (!(mini > 0.0 && maxi > mini))
 	{
 	  warning("bayes-priors: LOGUNIFORMPRIOR needs 0 < min < max; using min = max/1e6\n");
-	  mini = maxi * 1e-6f;
+	  mini = maxi * 1e-6;
 	}
       if (!(delta > 0.0))
 	delta = 1.0;
@@ -5408,7 +5415,7 @@ void set_bayes_options(char *value, option_fmt *options)
     case 'Z'/*slice sampler with uniform prior*/:
       /* there is no SLICE prior kind in which_prior() (it stopped the run):
          a uniform prior on [min,max] sampled with the slice sampler */
-      sscanf(valueptr,"%s%f%f", priortype, &mini, &maxi);
+      sscanf(valueptr,"%s%lf%lf", priortype, &mini, &maxi);
       prior->min = (MYREAL) mini;
       prior->max = (MYREAL) maxi;
       prior->delta = (MYREAL) (maxi - mini) / 10.;
@@ -5421,7 +5428,7 @@ void set_bayes_options(char *value, option_fmt *options)
          prior kind it counted the multiplier Jacobian twice (Hastings term
          and prior ratio), i.e. it sampled a prior proportional to x (NODATA:
          M mean 13.05 for [0.05,20] instead of 10.03). */
-      sscanf(valueptr,"%s%f%f%f", priortype, &mini, &maxi, &delta); 
+      sscanf(valueptr,"%s%lf%lf%lf", priortype, &mini, &maxi, &delta); 
       prior->min = (MYREAL) mini;
       prior->max = (MYREAL) maxi;
       prior->delta = (MYREAL) delta;
@@ -5437,7 +5444,7 @@ void set_bayes_options(char *value, option_fmt *options)
       }
       break;
       case 'E'/*expprior    */:   
-	sscanf(valueptr,"%s%f%f%f", priortype, &mini,&meani, &maxi);
+	sscanf(valueptr,"%s%lf%lf%lf", priortype, &mini,&meani, &maxi);
 	prior->min = (MYREAL) mini;
 	prior->mean = (MYREAL) meani;
 	prior->max = (MYREAL) maxi;
@@ -5448,7 +5455,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	switch(uppercase(priortype[1]))
 	  {
 	  case 'G'/*wgammaprior */:
-	    sscanf(valueptr,"%s%f%f%f%f%f", priortype, &mini,&meani, &maxi, &alpha, &delta);
+	    sscanf(valueptr,"%s%lf%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &alpha, &delta);
 	    prior->min = (MYREAL) mini;
 	    prior->mean = (MYREAL) meani;
 	    prior->max = (MYREAL) maxi;
@@ -5457,7 +5464,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	    prior->kind = WGAMMAPRIOR;
 	    break;
 	  case 'B'/*wbetaprior  */:
-	    sscanf(valueptr,"%s%f%f%f%f%f", priortype, &mini,&meani, &maxi, &alpha, &delta);
+	    sscanf(valueptr,"%s%lf%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &alpha, &delta);
 	    prior->min = (MYREAL) mini;
 	    prior->mean = (MYREAL) meani;
 	    prior->max = (MYREAL) maxi;
@@ -5466,7 +5473,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	    prior->kind = WBETAPRIOR;
 	    break;
 	  case 'N'/*wnormalprior*/:
-	    sscanf(valueptr,"%s%f%f%f%f%f", priortype, &mini,&meani, &maxi, &std, &delta);
+	    sscanf(valueptr,"%s%lf%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &std, &delta);
 	    prior->min = (MYREAL) mini;
 	    prior->mean = (MYREAL) meani;
 	    prior->max = (MYREAL) maxi;
@@ -5476,7 +5483,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	    break;
 	  case 'E'/*wexpprior   */:
 	  default:
-	    sscanf(valueptr,"%s%f%f%f%f", priortype, &mini,&meani, &maxi, &delta);
+	    sscanf(valueptr,"%s%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &delta);
 	    prior->min = (MYREAL) mini;
 	    prior->mean = (MYREAL) meani;
 	    prior->max = (MYREAL) maxi;
@@ -5486,7 +5493,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	  }
 	break;
       case 'B'/*Betaprior  */:   
-	sscanf(valueptr,"%s%f%f%f%f", priortype, &mini,&meani, &maxi, &alpha);
+	sscanf(valueptr,"%s%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &alpha);
 	prior->min = (MYREAL) mini;
 	prior->mean = (MYREAL) meani;
 	prior->max = (MYREAL) maxi;
@@ -5495,7 +5502,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	prior->delta = (prior->max + prior->min) / 10.;
 	break;
       case 'G'/*gammaprior  */:   
-	sscanf(valueptr,"%s%f%f%f%f", priortype, &mini,&meani, &maxi, &alpha);
+	sscanf(valueptr,"%s%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &alpha);
 	prior->min = (MYREAL) mini;
 	prior->mean = (MYREAL) meani;
 	prior->max = (MYREAL) maxi;
@@ -5505,7 +5512,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	break;
       case 'N'/*normalprior  */:
 	//warning("not supported yet!");
-	sscanf(valueptr,"%s%f%f%f%f", priortype, &mini,&meani, &maxi, &std);
+	sscanf(valueptr,"%s%lf%lf%lf%lf", priortype, &mini,&meani, &maxi, &std);
 	prior->min = (MYREAL) mini;
 	prior->mean = (MYREAL) meani;
 	prior->max = (MYREAL) maxi;
@@ -5514,7 +5521,7 @@ void set_bayes_options(char *value, option_fmt *options)
 	prior->delta = (fabs(prior->max) + fabs(prior->min)) / 10.;
 	break;
       case 'U'/*uniformprior*/:   
-	sscanf(valueptr,"%s%f%f%f", priortype, &mini, &maxi, &delta);
+	sscanf(valueptr,"%s%lf%lf%lf", priortype, &mini, &maxi, &delta);
 	prior->min = (MYREAL) mini;
 	prior->max = (MYREAL) maxi;
 	prior->mean = (prior->max + prior->min) / 2.;
