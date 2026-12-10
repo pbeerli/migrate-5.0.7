@@ -5800,6 +5800,7 @@ void pdf_print_options(world_fmt * world, option_fmt *options, data_fmt * data)
     pdf_printf_next(left_margin, &page_height,"Print options:\n");
         pdf_print_contents_at(left_margin + 10, page_height,"Data file:");
         pdf_printf_right_next(left_margin, &page_height,"%s", options->infilename);
+        pdf_print_contents_at(left_margin + 10, page_height,"Parameter file:");
 	pdf_printf_right_next(left_margin, &page_height,"%s", options->parmfilename);
         pdf_print_contents_at(left_margin + 10, page_height,"Haplotyping is turned on:");
         pdf_printf_right_next(left_margin, &page_height,"%s", options->haplotyping ?
@@ -5815,10 +5816,17 @@ void pdf_print_options(world_fmt * world, option_fmt *options, data_fmt * data)
             pdf_printf_right_next(left_margin, &page_height,"%s", options->logfilename);
         }
         
-	pdf_print_contents_at(left_margin + 10, page_height,"Posterior distribution raw histogram file:");
-	pdf_printf_right_next(left_margin, &page_height,"%s\n", options->bayesfilename);
-	pdf_print_contents_at(left_margin + 10, page_height,"Raw data from the MCMC run:");
-	pdf_printf_right_next(left_margin, &page_height,"%s\n", options->bayesmdimfilename);
+	/* only when written (bayes-file= / bayes-allfile=), as in the text outfile */
+	if (options->has_bayesfile)
+	  {
+	    pdf_print_contents_at(left_margin + 10, page_height,"Posterior distribution raw histogram file:");
+	    pdf_printf_right_next(left_margin, &page_height,"%s\n", options->bayesfilename);
+	  }
+	if (options->has_bayesmdimfile)
+	  {
+	    pdf_print_contents_at(left_margin + 10, page_height,"Raw data from the MCMC run:");
+	    pdf_printf_right_next(left_margin, &page_height,"%s\n", options->bayesmdimfilename);
+	  }
         
         pdf_print_contents_at(left_margin + 10, page_height,"Print data:");
         pdf_printf_right_next(left_margin, &page_height,"%45.45s", options->printdata ? "Yes" : "No");
