@@ -296,6 +296,24 @@ static float trunc_cdf_uni(float x, float *p)
   return x * (p[1] - p[0]) + p[0];
 }
 
+// log-uniform for prior_fmt: a draw and the quantile x (start values);
+// they fell to the uniform ones, so a log-uniform prior started at the
+// arithmetic middle of [min, max]
+static float trunc_random_logunif(float *p)
+{
+  MYREAL u = UNIF_RANDUM();
+  if (p[0] <= 0.0f)
+    return trunc_random_uni(p);
+  return (float) exp(log((double) p[0]) + (log((double) p[1]) - log((double) p[0])) * u);
+}
+
+static float trunc_cdf_logunif(float x, float *p)
+{
+  if (p[0] <= 0.0f)
+    return trunc_cdf_uni(x, p);
+  return (float) exp(log((double) p[0]) + (log((double) p[1]) - log((double) p[0])) * (double) x);
+}
+
 // uniform for prior_fmt
 static float trunc_random_exp(float *p)
 {
@@ -2051,6 +2069,12 @@ void check_bayes_priors(option_fmt *options, data_fmt *data, world_fmt *world)
 	  options->bayes_priors[j0].v[3]= (float) options->bayes_priors[j].std;
 	  options->bayes_priors[j0].random = trunc_random_normal; 
 	  options->bayes_priors[j0].cdf = trunc_cdf_normal;
+	  break;
+	case LOGUNIFORMPRIOR:
+	  options->bayes_priors[j0].v[2]= (float) options->bayes_priors[j].mean;
+	  options->bayes_priors[j0].v[3]= (float) options->bayes_priors[j].std;
+	  options->bayes_priors[j0].random = trunc_random_logunif;
+	  options->bayes_priors[j0].cdf = trunc_cdf_logunif;
 	  break;
 	case UNIFORMPRIOR:
 	default:
