@@ -26,9 +26,12 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 
 #include "migration.h"
+#include <time.h>
 
 
 extern void autotune_proposal(world_fmt *world, long which, long w);
 extern void burnin_chain (world_fmt * world);
 extern long  expected_end_burnin(world_fmt *world, MYREAL percent, long starttime, char * text);
+extern void slow_progress (world_fmt *world, const char *phase, long step, long stop, time_t *clock);
+extern void progress_line (const char *what, long step, long stop, time_t *clock, const char *extra);
 #endif

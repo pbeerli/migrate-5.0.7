@@ -84,6 +84,7 @@
 #include "speciate.h"
 #include "joint_ml.h"
 #include "mlf_hastings.h"
+#include "autotune.h"
 #ifdef MPI
 #include "migrate_mpi.h"
 extern const MPI_Datatype mpisizeof;
@@ -8675,8 +8676,14 @@ jc_chain (world_fmt *world, const jc_layout *ly, const boolean *active, jc_eval 
         nb = 1;
     }
   boolean skipping = FALSE;
+  time_t pclk[2];
+  if (beta == 1.0)
+    progress_line (NULL, 0, burn + sweeps, pclk, NULL);
   for (sweep = 0; sweep < burn + sweeps; sweep++)
     {
+      if (beta == 1.0 && sweep > 0 && (sweep & 15) == 0)
+        progress_line (sweeps > 0 ? "joint combination: sampling (stops early at the ESS target)" : "joint combination: burn-in",
+                       sweep, burn + sweeps, pclk, NULL);
       if (sweep == burn && beta == 1.0 && sweeps > 0)
         {   /* sampling at beta = 1: skip negligible genealogies (jc_local_skip) */
           jc_eval_skip (E, phi, TRUE);
@@ -9185,8 +9192,12 @@ jc_ss (world_fmt *world, const jc_layout *ly, const boolean *active, const doubl
     }
   double *step = jc_steps (world, ly);
   jc_chain (world, ly, active, &E, phi, step, 1.0, JC_BURNWARM, 0, NULL, NULL);   /* phi0: the main run's last state */
+  time_t pclk[2];
+  progress_line (NULL, 0, nr, pclk, NULL);
   for (k = nr - 1; k >= 0; k--)
     {
+      if (k < nr - 1)
+        progress_line ("joint marginal likelihood (stepping stone): temperatures", nr - 1 - k, nr, pclk, NULL);
       const double b0 = pow ((double) k / nr, 4.0);
       const double db = pow ((double) (k + 1) / nr, 4.0) - b0;
       double rb[5], mx = -HUGE_VAL, acc = 0.0, m = 0.0, v = 0.0;

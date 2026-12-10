@@ -1986,8 +1986,12 @@ void run_steps (world_fmt ** universe,
     if (delta==0)
       delta=1;
 #endif
+    time_t clk[2];
+    slow_progress (EARTH, "sampling", 0, steps - start, clk);
     for (step = start; step < steps; step++)
     {
+      if (step > start)
+        slow_progress (EARTH, "sampling", step - start, steps - start, clk);
 #ifdef MPI
       // check_memory_limit() does not work;
 #else

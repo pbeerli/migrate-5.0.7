@@ -35,6 +35,7 @@
 #include "haplotype.h"
 #include "skyparam.h"
 #include "speciate.h"
+#include "autotune.h"
 
 extern void print_menu_equilib (world_fmt * world);
 extern int myID;
@@ -243,6 +244,58 @@ long  expected_end_burnin(world_fmt *world, MYREAL percent, long starttime, char
     return mytime;
 }
 
+/// a progress line for long phases, serial and MPI: at most one every
+/// PROGRESS_SECONDS (environment MIGRATE_PROGRESS_SECONDS overrides), and
+/// only once a phase has run that long, so fast runs print nothing more.
+/// Call with step = 0 to start the clock of a phase. what names the phase,
+/// extra is appended (may be NULL).
+#define PROGRESS_SECONDS 300
+void progress_line (const char *what, long step, long stop, time_t *clock, const char *extra)
+{
+  time_t now = time (NULL);
+  char endstr[STRSIZE], nowstr[STRSIZE];
+  static long every = -1;
+  if (step <= 0)
+    {
+      clock[0] = clock[1] = now;
+      return;
+    }
+  if (every < 0)
+    {
+      const char *e = getenv ("MIGRATE_PROGRESS_SECONDS");
+      every = (e != NULL && atol (e) > 0) ? atol (e) : PROGRESS_SECONDS;
+    }
+  if (now - clock[1] < every || stop <= 0)
+    return;
+  clock[1] = now;
+  {
+    const double f = (double) step / (double) stop;
+    const time_t end = now + (time_t) ((double) (now - clock[0]) * (1.0 - f) / f);
+    strftime (endstr, STRSIZE, "%H:%M %b %d", localtime (&end));
+    strftime (nowstr, STRSIZE, "%H:%M:%S", localtime (&now));
+    /* one FPRINTF per line: under MPI it is one message to the master,
+       which prints it whole */
+#ifdef MPI
+    FPRINTF (stdout, "[%3i] %s   %s %.1f%% (%li of %li), expected end %s%s\n",
+             myID, nowstr, what, 100.0 * f, step, stop, endstr, extra != NULL ? extra : "");
+#else
+    FPRINTF (stdout, "%s   %s %.1f%% (%li of %li), expected end %s%s\n",
+             nowstr, what, 100.0 * f, step, stop, endstr, extra != NULL ? extra : "");
+    fflush (stdout);
+#endif
+  }
+}
+
+/// progress of the cold chain's burn-in or sampling of a locus
+void slow_progress (world_fmt *world, const char *phase, long step, long stop, time_t *clock)
+{
+  char what[LINESIZE];
+  if (!world->cold)
+    return;
+  mysnprintf (what, LINESIZE, "locus %li, replicate %li: %s", world->locus + 1, world->rep + 1, phase);
+  progress_line (what, step, stop, clock, NULL);
+}
+
 void burnin_progress(MYREAL percent)
 {
     char nowstr[STRSIZE]; // will hold time of day
@@ -276,6 +329,7 @@ void burnin_bayes(world_fmt * world)
   int choice;
   boolean success=FALSE;
   boolean done=FALSE;
+  time_t clk[2];
   if(stop==0)
     return;
   if(delta==0)
@@ -293,8 +347,11 @@ void burnin_bayes(world_fmt * world)
 #ifndef MPI
   starttime = expected_end_burnin(world,0.0, 0, " " );
 #endif
+  slow_progress (world, "burn-in", 0, stop, clk);
   for (step = 1; step <= stop; step++)
     {
+      if ((step & 1023) == 0)
+        slow_progress (world, "burn-in", step, stop, clk);
 #ifndef MPI
       // too much writing for MPI therefore we do not report progress on burnin
       if (!reportdone && progress && step % delta == 0)
