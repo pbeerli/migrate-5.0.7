@@ -273,6 +273,22 @@ void symbol_Growth(double lx, double ly, int size, long subscript)
     // backt to default
     HPDF_Page_SetFontAndSize (page, helv, 10);
 }
+/* a prior bound for the PDF prior table: five characters as before
+   (0.010, 1.446, 10.00), small values as 1.0e-05 (the full-precision
+   9.999999747e-06 ran into the next columns) */
+static char *pdf_prior_number(char *tmp, double x)
+{
+  if (x != 0.0 && fabs (x) < 1e-3)
+    mysnprintf (tmp, LINESIZE, "%.1e", x);
+  else
+    {
+      char t[LINESIZE];
+      mysnprintf (t, LINESIZE, "%f", x);
+      mysnprintf (tmp, LINESIZE, "%.5s", t);
+    }
+  return tmp;
+}
+
 void symbol_mlf(double lx, double ly, int size, long subscript)
 {
     char *growthtitle = "\xce\xb1"; /* U+03B1 alpha (symb is a Unicode font) */
@@ -3254,6 +3270,10 @@ pdf_bayes_print_ess(world_fmt *world)
 	  pdf_advance(&page_height);
         }
     }
+    // likelihood of trees: the genealogy slot follows all parameters
+    // (collect_ess_values); j1 was the index left over from the loops
+    // above, so the row repeated the last parameter's values
+    j1 = world->numparam;
     // likelihood of trees
     pretty_ua_push(HPDF_UA_ROLE_TR);
     pretty_ua_push(HPDF_UA_ROLE_TD);
@@ -5566,12 +5586,12 @@ void pdf_print_options(world_fmt * world, option_fmt *options, data_fmt * data)
 	tr_elem = pretty_ua_push(HPDF_UA_ROLE_TR);
 	cell_elem = pretty_ua_push(HPDF_UA_ROLE_TD);
 	pretty_ua_begin_content(page);
-	pdf_print_tableline(width, "%3li %s %s %s %s %s %5.5s %5.5s %9.9s %6.6s %s", z++ /*pa*/, ptypename, fstr, tstr,
+	pdf_print_tableline(width, "%3li %s %s %s %s %s %s %s %9.9s %6.6s %s", z++ /*pa*/, ptypename, fstr, tstr,
 			    //text[is_priortype(options->bayes_priors,options->bayes_priors_num, options->bayes_priors[pa].type)],
                            priorkind,
-                           show_priormin(mytext1, ptr),
-                           show_priormean(mytext2, ptr),
-                           show_priormax(mytext3, ptr),
+                           pdf_prior_number(mytext1, ptr->min),
+                           pdf_prior_number(mytext2, ptr->mean),
+                           pdf_prior_number(mytext3, ptr->max),
                            show_priordelta(mytext4, ptr),
                            show_priorbins(mytext, ptr),
 			    mytext5

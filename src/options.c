@@ -999,8 +999,8 @@ void fill_printvar_startparam(option_fmt *options, char *(paramtgen[]), char *(p
     case RANDOMPRIOR:
       strcpy (*paramtgen, "RANDOM start value from the prior");
       break;
-    default:
-      strcpy (*paramtgen, "ERROR");
+    default:   /* none given: the prior median (set_mystartparams) */
+      strcpy (*paramtgen, "at the prior median");
       break;
     }
   switch (startguessvalue(options,MIGPRIOR))
@@ -1014,8 +1014,8 @@ void fill_printvar_startparam(option_fmt *options, char *(paramtgen[]), char *(p
     case RANDOMPRIOR:
       strcpy (*parammgen, "RANDOM start value from the prior");
       break;
-    default:
-      strcpy (*parammgen, "ERROR");
+    default:   /* none given: the prior median (set_mystartparams) */
+      strcpy (*parammgen, "at the prior median");
       break;
     }
 }
@@ -1248,7 +1248,7 @@ print_options (FILE * file, world_fmt * world, option_fmt * options,
 	is_priorkind(ptr, priorkind);
 	/* the table's 10-character columns: parm_number() writes small
 	   values as %.10g, which the column cut to "9.99999974" for 1e-5 */
-#define PRIOR_COLUMN(t, x) mysnprintf ((t), LINESIZE, ((x) != 0.0 && fabs (x) < 1e-4) ? "%.4e " : "%f ", (double) (x))
+#define PRIOR_COLUMN(t, x) mysnprintf ((t), LINESIZE, ((x) != 0.0 && fabs (x) < 1e-4) ? "%.1e " : "%f ", (double) (x))
 	PRIOR_COLUMN (mytext1, ptr->min);
 	PRIOR_COLUMN (mytext2, ptr->mean);
 	PRIOR_COLUMN (mytext3, ptr->max);
