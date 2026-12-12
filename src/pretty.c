@@ -4155,6 +4155,7 @@ void pdf_pretty_histogram(long pa, long rpa,long numbins, double * results, long
     else
       maxival = (double) maxi[rpa];
     long nbhere = bins[rpa];
+    double *hv = NULL;   /* the drawn heights: results, or for log bins their densities */
     if (bayes->logbin[rpa] > 0.0 && minival > 0.0 && maxival > minival)
       {   /* LOGUNIFORM prior: the bins are uniform in log(parameter), so the
              histogram is drawn on a log10 axis, starting at the decade below
@@ -4169,6 +4170,23 @@ void pdf_pretty_histogram(long pa, long rpa,long numbins, double * results, long
           f2 = 0;
         if (f2 > f)
           f2 = f;
+        {   /* draw the density per unit of the parameter (mass / bin width),
+               the density the table's mode and HPD intervals come from
+               (calc_hpd_credibility()); the bin masses are the density of
+               log(parameter), whose peak lies to the right of the mode */
+          const MYREAL m0 = (mini == NULL) ? (MYREAL) themin : mini[rpa];
+          double sum = 0.0;
+          long i;
+          hv = (double *) mycalloc ((size_t) bins[rpa] + 1, sizeof (double));
+          for (i = 0; i < bins[rpa] - f2; i++)
+            {
+              hv[i] = results[numbins + f2 + i] / (double) bayes_hist_width (bayes, rpa, m0, f2 + i);
+              sum += hv[i];
+            }
+          if (sum > 0.0)
+            for (i = 0; i < bins[rpa] - f2; i++)
+              hv[i] /= sum;
+        }
         minival = bayes_hist_lower (bayes, rpa, minival, f2);
         numbins += f2;
         nbhere -= f2;
@@ -4201,29 +4219,31 @@ void pdf_pretty_histogram(long pa, long rpa,long numbins, double * results, long
     switch(bayes->prettyhist)
     {
         case PRETTY_MAX:
-            pdf_histogram( &results[numbins],&set50[numbins], &set95[numbins],
+            pdf_histogram( hv != NULL ? hv : &results[numbins],&set50[numbins], &set95[numbins],
                           nbhere,(double) delta, (double) minival, (double) maxival,
                           lx,ly,187,116, FALSE, &world->bayes->priors[numbins]);
             break;
         case PRETTY_P99:
-            pdf_histogram( &results[numbins],&set50[numbins], &set95[numbins],
+            pdf_histogram( hv != NULL ? hv : &results[numbins],&set50[numbins], &set95[numbins],
                           nbhere,(double) delta, (double) minival, -9999,
                           lx,ly,187,116, FALSE, &world->bayes->priors[numbins]);
             break;
         case PRETTY_P99MAX:
             p99bins = (long)((themax-themin)/(double)delta);
-            pdf_histogram( &results[numbins],&set50[numbins], &set95[numbins],
+            pdf_histogram( hv != NULL ? hv : &results[numbins],&set50[numbins], &set95[numbins],
                           p99bins,(double) delta, themin, themax,
                           lx,ly,187,116, FALSE, &world->bayes->priors[numbins]);
             break;
         case PRETTY_P100:
         default:
-            pdf_histogram( &results[numbins],&set50[numbins], &set95[numbins],
+            pdf_histogram( hv != NULL ? hv : &results[numbins],&set50[numbins], &set95[numbins],
                           nbhere,(double) delta, (double) minival, -999,
                           lx,ly,187,116, FALSE, &world->bayes->priors[numbins]);
             break;
     }
     pdf_hist_logaxis = FALSE;
+    if (hv != NULL)
+      myfree (hv);
 }
 
 
