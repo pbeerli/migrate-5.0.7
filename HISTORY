@@ -12,6 +12,19 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 12  Migrate 6.1.133 Ported from 7.1.0: log-uniform priors started at the
+             arithmetic middle of their range (start values median and random
+             used the uniform functions); priors were read in single precision
+             (1e-5 became 9.99999974e-06), and small bounds print as 1.0e-05;
+             a crash with mig-histogram=ALL without a bin size and file;
+             rates=/prob-rates= with too few values read past the end (now an
+             error); the PDF ESS table repeated a parameter's values in the
+             Genealogies row; start values reported as 'ERROR' now read 'at the
+             prior median'; the PDF lists bayes-file names only when written.
+             Long burn-in, sampling and joint phases print progress lines (at
+             most every 5 min, MIGRATE_PROGRESS_SECONDS overrides)
+             [Peter Beerli].
+
 December 8   Migrate 6.1.132 Ported from 7.0.155: The joint combination is faster with skyline=PARAM: each
              proposal read the segment terms from every genealogy's full record,
              which made it memory-bound; the terms now come from compact columns
