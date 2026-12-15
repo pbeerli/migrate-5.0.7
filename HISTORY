@@ -12,7 +12,13 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
-December 13  Migrate 6.1.134 Log-uniform histograms in the PDF show the density per
+December 15  Migrate 6.1.135 Fixed: Mittag-Leffler with splits could keep chains
+             stuck in an impossible start genealogy all run, and heated swaps
+             passed those states to the cold chain; the scaler could accept a
+             parameter outside its prior bounds; a buffer overflow in the
+             bayesallfile writer with very large values [Peter Beerli].
+
+December 13  Migrate 6.1.134Log-uniform histograms in the PDF show the density per
              unit of the parameter, so the peak is the table's mode and the HPD
              shading surrounds it (the bin masses were the density of the log,
              peaked right of the mode) [Peter Beerli].
