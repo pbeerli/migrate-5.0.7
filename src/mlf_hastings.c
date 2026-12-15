@@ -1718,6 +1718,16 @@ double mlh_log_correction(world_fmt *world, proposal_fmt *proposal,
 #endif
   /* G' with density 0 (an event tie, MLH_LOG0) is rejected; its proposal
      density can be 0 as well, and the two would cancel */
+  if (logp_old <= -HUGE / 2.0)
+    {   /* the current genealogy is impossible (a start tree with crossings
+           beyond a split's truncation, each worth -HUGE): it has no
+           stationary mass, so any move that does not add impossible terms
+           may leave it; the ratio terms are meaningless here, and the
+           check below would reject every move whose reverse path is
+           impossible too, which kept such chains there for the whole run
+           (heated swaps then handed them to the cold chain) */
+      return (logp_new >= logp_old) ? 0.0 : (double) -HUGE;
+    }
   if (logq_old <= -HUGE / 2.0 || logp_new <= -HUGE / 2.0)
     return (double) -HUGE;
   return (logp_new - logp_old) + (logq_old - logq_new);

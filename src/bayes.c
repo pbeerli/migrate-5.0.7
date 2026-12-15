@@ -3176,6 +3176,11 @@ long scaler_update(world_fmt *world)
       newlogprior = calculate_prior(world);
       if (nev != mlh_count_events_above(world, t0))
         success = FALSE;   /* an event left (t0, inf) in rounding: density 0 */
+      else if (newlogprior <= (double) -HUGE / 2.0)
+        success = FALSE;   /* a parameter left its prior support; checked on
+                              its own, because an old p(G) at its floor
+                              (-HUGE) would cancel the prior's -HUGE in the
+                              ratio below */
       else
       {
         MYREAL dlogpg = probg_treetimes(world) - oldpg;
