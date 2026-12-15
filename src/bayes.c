@@ -3612,7 +3612,17 @@ void	  print_bayes_tofile(FILE *mdimfile, MYREAL *params, bayes_fmt *bayes, worl
         temp[8] = (float) world->treelen;
         z=9;
 #else
-        temp = (char*) mycalloc(bayes->linesize, sizeof(char));
+        {
+          /* every field is one %f (at most ~320 characters for any
+             double); the buffer must hold the widest possible record, not
+             twice the first one: a huge tree length or prior later
+             overflowed it */
+          long nfields = 12 + nn + 3 * world->options->heated_chains
+            + (world->options->skyline_param
+               ? world->timeelements * (1 + world->numpop2) : 0);
+          long need = nfields * 330 + LINESIZE;
+          temp = (char*) mycalloc((size_t) MAX(bayes->linesize, need), sizeof(char));
+        }
         c = mysnprintf(temp, LINESIZE, "%li\t%li\t%li\t%f\t%f\t%f\t%f\t%li\t%f",
 		       step, locus+1, replicate+1, params[0], params[1],
 		       params[0] - params[1],

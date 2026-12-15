@@ -358,11 +358,13 @@ fill_worldoptions (worldoption_fmt * wopt, option_fmt * options, long numpop)
       }//1229
     if(wopt->thetag==NULL)
       wopt->thetag = (MYREAL *) mycalloc (numpop2 + 2, sizeof (MYREAL));
-    memcpy (wopt->thetag, options->thetag,
-            sizeof (MYREAL) * (size_t) options->numthetag);
+    if (options->numthetag > 0)
+      memcpy (wopt->thetag, options->thetag,
+              sizeof (MYREAL) * (size_t) options->numthetag);
     if (wopt->mg==NULL)
       wopt->mg = (MYREAL *) mycalloc (numpop2 + 2, sizeof (MYREAL));
-    memcpy (wopt->mg, options->mg, sizeof (MYREAL) * (size_t) options->nummg);
+    if (options->nummg > 0)
+      memcpy (wopt->mg, options->mg, sizeof (MYREAL) * (size_t) options->nummg);
     wopt->zeron = 0; //=options->zeron;
     if(wopt->zeroparam==NULL)
       wopt->zeroparam = (long *) mycalloc ((1 + wopt->zeron), sizeof (long));
