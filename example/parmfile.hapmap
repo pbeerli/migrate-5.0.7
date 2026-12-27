@@ -526,7 +526,9 @@ gelman-convergence=No
 #       NO     no replication of run
 #       YES    replicate run
 #           VALUE     number between 2 and many, complete replicates
-replicate=NO
+#   YES:10 is recommended: every replicate starts from its own random genealogy, and the
+#   table of convergence compares them; a single chain cannot show that it is stuck.
+replicate=YES:10
 #
 #-------------------------------------------------------------------------------
 #

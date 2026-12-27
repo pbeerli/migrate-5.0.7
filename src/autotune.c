@@ -27,6 +27,7 @@
 #include "migrate_mpi.h"
 #include "random.h"
 #include "bayes.h"
+#include "convergence.h"
 #include "priors.h"
 #include "windowupdate.h"
 #include "mcmc.h"
@@ -414,6 +415,7 @@ void burnin_bayes(world_fmt * world)
 	world->bayes->hypercount=0;
     }
   world->treesdone += stop;
+  conv_burnin (world, step < stop ? step : stop);
   myfree(autocorrelation);
 }
 

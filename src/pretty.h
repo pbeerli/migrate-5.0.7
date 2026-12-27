@@ -123,6 +123,7 @@ extern void pdf_print_haplotypes(world_fmt *world);
 extern void pdf_print_stored_warnings(world_fmt *world);
 extern void pdf_seqerror_report(world_fmt *world);
 extern void pdf_print_gelman_rubin_table(world_fmt *world);
+extern void pdf_print_convergence_table(world_fmt *world);
 extern void pdf_print_haplotypes2(char *buffer, long buflen);
 
 // assignment

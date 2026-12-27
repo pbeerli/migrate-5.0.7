@@ -32,6 +32,7 @@
 #include "skyparam.h"
 #include "pretty.h"
 #include "joint_combine.h"
+#include "convergence.h"
 #include "data.h"
 #include "options.h"
 #include "migevents.h"
@@ -3715,6 +3716,81 @@ void pdf_burnin_stops(world_fmt *world, long maxreplicate)
     pretty_ua_pop(); /* TABLE */
     pdf_advance(&page_height);
     pdf_advance(&page_height);
+}
+
+///
+/// the convergence table (convergence.c), as in the outfile
+void pdf_print_convergence_table(world_fmt *world)
+{
+    static const double offset[CONV_COLS]={0.,33.,68.,186.,300.,354.};
+    char cell[CONV_COLS][CONV_CELL];
+    char title[]="Convergence of the chains of each locus";
+    char line[LINESIZE];
+    double page_width;
+    double lx;
+    long i, k;
+    const long n = conv_rows(world);
+    if (n == 0)
+      return;
+    left_margin = 55.0;
+    lx = left_margin;
+    pdf_print_section_title(&page_width, &page_height, title);
+    HPDF_Page_SetFontAndSize (page, helv, 10.0);
+    pretty_ua_push(HPDF_UA_ROLE_P);
+    pretty_ua_begin_content(page);
+    for (i = 0; conv_note(i) != NULL; i++)
+      {
+        mysnprintf(line, LINESIZE, "%s", conv_note(i));
+        pdf_print_contents_at(lx, page_height, line);
+        pdf_advance(&page_height);
+      }
+    pretty_ua_end_content(page);
+    pretty_ua_pop(); /* P: note */
+    if (conv_summary(world, line, sizeof(line)))
+      {
+        pretty_ua_push(HPDF_UA_ROLE_P);
+        pretty_ua_begin_content(page);
+        pdf_print_contents_at(lx, page_height, line);
+        pretty_ua_end_content(page);
+        pretty_ua_pop(); /* P: summary */
+        pdf_advance(&page_height);
+      }
+    pdf_advance(&page_height);
+    pretty_ua_push(HPDF_UA_ROLE_TABLE);
+    pretty_ua_push(HPDF_UA_ROLE_TR);
+    for (k = 0; k < CONV_COLS; k++)
+      {
+        mysnprintf(line, LINESIZE, "%s", conv_column(k));
+        pretty_ua_push(HPDF_UA_ROLE_TH);
+        pretty_ua_set_table_header_scope(HPDF_UA_SCOPE_COLUMN);
+        pretty_ua_begin_content(page);
+        pdf_print_contents_at(lx + offset[k], page_height, line);
+        pretty_ua_end_content(page);
+        pretty_ua_pop(); /* TH */
+      }
+    pretty_ua_pop(); /* TR: header */
+    pdf_advance(&page_height);
+    pretty_ua_begin_artifact(page);
+    pdf_draw_line(50, page_height, page_width-50, page_height);
+    pretty_ua_end_artifact(page);
+    pdf_advance(&page_height);
+    for (i = 0; i < n; i++)
+      {
+        if (!conv_row(world, i, cell))
+          continue;
+        pretty_ua_push(HPDF_UA_ROLE_TR);
+        for (k = 0; k < CONV_COLS; k++)
+          {
+            pretty_ua_push(HPDF_UA_ROLE_TD);
+            pretty_ua_begin_content(page);
+            pdf_print_contents_at(lx + offset[k], page_height, cell[k]);
+            pretty_ua_end_content(page);
+            pretty_ua_pop(); /* TD */
+          }
+        pretty_ua_pop(); /* TR */
+        pdf_advance(&page_height);
+      }
+    pretty_ua_pop(); /* TABLE */
 }
 
 ///

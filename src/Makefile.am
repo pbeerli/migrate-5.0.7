@@ -22,7 +22,7 @@ COMMON_SOURCES = \
     sighandler.c skyline.c skyparam.c slice.c sort.c speciate.c tools.c \
     tree.c uep.c watterson.c world.c znzlib.c mittag_leffler.c hermite_interpoly.c \
     mittag_leffler_interpol_data.c romberg.c tables.c mlalpha.c windowupdate.c mlf_hastings.c \
-    joint_combine.c \
+    convergence.c joint_combine.c \
     joint_ml.c \
     hpdf_ua_context.c hpdf_ua_docmeta.c hpdf_ua_metadata.c hpdf_ua_structure.c hpdf_ua_stack.c \
     pretty_ua.c pdf_fonts_embedded.c
@@ -44,7 +44,7 @@ noinst_HEADERS = \
     skyline.h skyparam.h slice.h sort.h speciate.h tables.h tools.h \
     tree.h uep.h watterson.h windows_timveval.h windowupdate.h world.h \
     znzlib.h hpdf_ua.h hpdf_ua_private.h pretty_ua.h pdf_fonts_embedded.h \
-    joint_combine.h joint_ml.h mlf_hastings.h
+    convergence.h joint_combine.h joint_ml.h mlf_hastings.h
 
 # Shared flags (common defines + local includes)
 COMMON_CPPFLAGS = \

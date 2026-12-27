@@ -38,6 +38,7 @@ $Id: migrate_mpi.c 2170 2013-09-19 12:08:27Z beerli $
 #include "skyparam.h"
 #include "marginallike.h"
 #include "joint_combine.h"
+#include "convergence.h"
 #include "migevents.h"
 #include "pretty.h"
 #include "reporter.h"
@@ -811,6 +812,7 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
     
     if(maxreplicate>1)
       {
+	conv_locus_begin(universe[0], maxreplicate);
 	// number of nodes available for replicate workers,
 	// numcpu - nbase - 1 [for masternode] and maxreplicate-1 
 	// [locus-worker is doing one replicate itself]  are limiting
@@ -840,6 +842,7 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
 		      heating_pool, usize,
 		      treefilepos, Gmax); 
 	who[0] = myID;
+	conv_replicate_end(universe[0], 0);
         MYMPIWAITALL(numsent,irequests, istatus); // wait for all replicators to finish
         if (do_gelman)
           {
@@ -860,6 +863,7 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
                 run_replicate(locus, replicate, universe, options, data, 
                               heating_pool, usize, treefilepos, Gmax);
                 who[replicate] = myID;
+                conv_replicate_end(universe[0], replicate);
                 if (do_gelman)
                   {
                     chain_means(&universe[0]->convergence->chain_means[replicate * convergence_len], universe[0]);
@@ -905,6 +909,7 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
                 who[senderreplicate] = sender;
                 universe[0]->convergence->rep_firstrow = universe[0]->bayes->numparams;
                 mpi_receive_replicate(sender, tag, locus, senderreplicate, universe[0]); 
+                conv_replicate_end(universe[0], senderreplicate);
                 if (do_gelman)
                   {
                     /* no local run_chains() for this replicate: chain_means()
@@ -936,9 +941,11 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
       }
     else
       { /* no replicates */
+        conv_locus_begin(universe[0], 1);
         run_replicate(locus, 0, universe, options, data, 
                       heating_pool, usize,
                       treefilepos, Gmax);
+        conv_replicate_end(universe[0], 0);
       }    
     if (do_gelman && maxreplicate > 1)
       {
@@ -949,6 +956,7 @@ mpi_run_locus(world_fmt ** universe, int usize, option_fmt * options,
     myfree(temp);
     myfree(tempstr);
     myfree(who);
+    conv_locus_end(universe[0], locus);
     /* locus checkpoint: the marginal-likelihood sums of this finished
        locus (recover=YES restores them, marginallike.c) */
     ckpt_write_locus (universe[0], options, locus);
@@ -1479,6 +1487,9 @@ mpi_maximize_worker (world_fmt * world, option_fmt *options, long kind, long rep
 	  break;
         case MIGMPI_HEAT: // returns this rank's averageheat[] and its weight
 	  mpi_collect_heat_worker (world);
+	  break;
+        case MIGMPI_CONV: // returns the convergence results of this rank's loci
+	  mpi_collect_conv_worker (world);
 	  break;
         case MIGMPI_JC: // evaluate this rank's loci for the joint multi-locus combination
 	  jc_worker_service (world, (long) temp[1]);
@@ -4407,6 +4418,41 @@ void mpi_collect_heat_master (world_fmt * world)
 }
 
 ///
+/// MPI master: collect the convergence results (convergence.c) of the loci
+/// that every rank finished
+void mpi_collect_conv_master (world_fmt * world)
+{
+  int worker;
+  long numelem  = world->numpop2 + (world->options->gamma ? 1 : 0);
+  long numelem2 = 2 * numelem;
+  MYREAL *temp = (MYREAL *) mycalloc (numelem2 + 2, sizeof (MYREAL));
+  MPI_Status status;
+  temp[0] = (MYREAL) MIGMPI_CONV;
+  for (worker = 1; worker < numcpu; worker++)
+    MYMPISEND (temp, numelem2 + 2, mpisizeof, worker, worker, comm_world);
+  myfree (temp);
+  for (worker = 1; worker < numcpu; worker++)
+    {
+      long bufsize;
+      MYREAL *buf;
+      MYMPIRECV (&bufsize, ONE, MPI_LONG, MPI_ANY_SOURCE, (MYINT) CONVTAG, comm_world, &status);
+      buf = (MYREAL *) mycalloc ((size_t) bufsize, sizeof (MYREAL));
+      MYMPIRECV (buf, bufsize, mpisizeof, status.MPI_SOURCE, (MYINT) CONVTAG, comm_world, &status);
+      conv_unpack_results (world, buf);
+      myfree (buf);
+    }
+}
+
+void mpi_collect_conv_worker (world_fmt * world)
+{
+  MYREAL *buf = NULL;
+  long bufsize = conv_pack_results (world, &buf);
+  MYMPISEND (&bufsize, ONE, MPI_LONG, MASTER, (MYINT) CONVTAG, comm_world);
+  MYMPISEND (buf, bufsize, mpisizeof, MASTER, (MYINT) CONVTAG, comm_world);
+  myfree (buf);
+}
+
+///
 /// MPI worker: reply with this rank's temperatures (kept by
 /// run_replicate()) and the number of (locus, replicate) units it ran
 void mpi_collect_heat_worker (world_fmt * world)
@@ -5544,6 +5590,11 @@ mpi_receive_replicate(int sender, int tag, long locus, long replicate, world_fmt
       MYMPIRECV (buffer, bufsize, mpisizeof, (MYINT) sender, (MYINT) tag, comm_world, &status);
       jc_unpack_buffer(buffer, world, locus, replicate, world->numpop);
     }
+  /* the samples compared between the replicates (convergence.c) */
+  MYMPIRECV (&bufsize, ONE, MPI_LONG, (MYINT) sender, (MYINT) tag, comm_world, &status);
+  buffer = (MYREAL *) myrealloc (buffer, bufsize * sizeof (MYREAL));
+  MYMPIRECV (buffer, bufsize, mpisizeof, (MYINT) sender, (MYINT) tag, comm_world, &status);
+  conv_unpack_replicate(buffer);
     myfree(buffer);
 }
 
@@ -5637,6 +5688,10 @@ mpi_send_replicate(int sender, long locus,  long replicate, world_fmt * world)
       MYMPISEND (buffer, bufsize, mpisizeof, (MYINT) sender, (MYINT) (locus+1 + REPTAG), comm_world);
       jc_clear_locus(world, locus); // the locus worker now holds them
     }
+  /* the samples compared between the replicates (convergence.c) */
+  bufsize = conv_pack_replicate(&buffer);
+  MYMPISEND (&bufsize, ONE, MPI_LONG, (MYINT) sender, (MYINT) (locus+1+ REPTAG), comm_world);
+  MYMPISEND (buffer, bufsize, mpisizeof, (MYINT) sender, (MYINT) (locus+1 + REPTAG), comm_world);
   myfree(buffer);
 }
 

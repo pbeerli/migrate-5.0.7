@@ -5136,6 +5136,8 @@ print_parm_comment(&bufsize, buffer, allocbufsize, "Report M (=migration rate/mu
     print_parm_comment(&bufsize, buffer, allocbufsize, "      NO     no replication of run");
     print_parm_comment(&bufsize, buffer, allocbufsize, "      YES    replicate run");
     print_parm_comment(&bufsize, buffer, allocbufsize, "          VALUE     number between 2 and many, complete replicates");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   YES:10 is recommended: every replicate starts from its own random genealogy, and the");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   table of convergence compares them; a single chain cannot show that it is stuck.");
     if(!options->replicate)
       {
         print_parm(&bufsize, buffer, allocbufsize, "replicate=NO");

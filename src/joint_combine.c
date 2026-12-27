@@ -407,7 +407,7 @@ jc_gate_same (const jc_layout *ly, long p)
 }
 
 static void
-jc_layout_make (world_fmt *world, jc_layout *ly)
+jc_layout_build (world_fmt *world, jc_layout *ly, boolean nogrid)
 {
   const long numpop = world->numpop;
   const long npx = world->numparamcumvec[SPLITSTDPRIOR];
@@ -546,7 +546,7 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
             }
         }
       ly->off_D[k] = ly->nrow;           /* centre, split-event count, grid */
-      ly->nrow += 2 + JC_NM * ly->split_ns[k];
+      ly->nrow += 2 + (nogrid ? 0 : JC_NM * ly->split_ns[k]);
       ly->nsplit++;
     }
   /* divergence-order TREE or RANK: the parent group of a group is the group
@@ -836,6 +836,20 @@ jc_layout_make (world_fmt *world, jc_layout *ly)
     }
   ly->off_rep = ly->nrow;   /* the replicate, last: the Monte Carlo error blocks */
   ly->nrow += 1;
+}
+
+/* sharp splits use the count timeline, not the grids over D and S: when the
+   splits turn out sharp (known only at the end of the layout) it is built
+   again without them (10 split entries: 55 kB per genealogy become 10 kB) */
+static void
+jc_layout_make (world_fmt *world, jc_layout *ly)
+{
+  jc_layout_build (world, ly, FALSE);
+  if (ly->sharp && ly->nsplit > 0)
+    {
+      jc_layout_free (ly);
+      jc_layout_build (world, ly, TRUE);
+    }
 }
 
 /* the segment of age t: the last s with segt[s] <= t (mlh_seg()) */
@@ -2105,20 +2119,19 @@ jc_sharp_find (world_fmt *world, const jc_layout *ly, double *st)
   R[1] = (double) ni;
 }
 
-/* the D blocks of sharp splits: empty (no split event, flat); the split
-   terms are in the unit JC_U_SPLITRB */
+/* the D blocks of sharp splits: empty (no split event, flat; the split
+   terms are in the unit JC_U_SPLITRB). They hold no grid (jc_layout_make()
+   takes it out of the row), jc_row_value() returns its zero */
 static void
 jc_sharp_clear (const jc_layout *ly, double *st)
 {
-  long j, k;
+  long k;
   if (!ly->sharp)
     return;
   for (k = 0; k < ly->nsplit; k++)
     {
       st[ly->off_D[k]] = 0.0;
       st[ly->off_D[k] + 1] = 0.0;
-      for (j = 0; j < ly->split_ns[k] * JC_NM; j++)
-        st[ly->off_D[k] + 2 + j] = 0.0;
     }
 }
 
@@ -2494,6 +2507,8 @@ jc_record_divergence (world_fmt *world, const jc_layout *ly, double *st)
   const long T = world->treetimes->T;
   vtlist *tl = world->treetimes->tl;
   long i, k, a, b;
+  if (ly->sharp)   /* no grids, see jc_sharp_clear() */
+    return;
   for (k = 0; k < ly->nsplit; k++)
     {
       species_fmt *sp = &world->species_model[ly->split_model[k]];
@@ -3206,7 +3221,7 @@ jc_record_sample (world_fmt *world)
           b->seen = 0;
           jc_record_divergence (world, &ly, st);   /* only for kept rows */
           jc_sharp_clear (&ly, st);
-          if (getenv ("MIGRATE_JC_RBCHECK") != NULL && ly.rb && st[ly.off_R] >= 0.0)
+          if (getenv ("MIGRATE_JC_RBCHECK") != NULL && ly.rb && !ly.sharp && st[ly.off_R] >= 0.0)
             jc_rb_check (world, &ly, st);
           if (getenv ("MIGRATE_JC_SHARPCHECK") != NULL)
             jc_sharp_check (world, &ly, st, spells, nspell, nsp);
@@ -3733,6 +3748,8 @@ jc_row_value (const jc_layout *ly, const double *st, long k, long b, double mu)
   jc_row_window (ly, st, k, b, &L, &U);
   if (mu < L)
     return JC_DOUT;
+  if (ly->sharp)   /* the empty grid */
+    return 0.0;
   if (mu > U)   /* without a split event the term is flat above its window */
     return (st[ly->off_D[k] + 1] == 0.0) ? D[JC_NM - 1] : JC_DOUT;
   if (!(U > L))   /* a fixed D: every node is at D */

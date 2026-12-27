@@ -44,6 +44,7 @@
 #include "migration.h"
 #include "options.h"
 #include "bayes.h"
+#include "convergence.h"
 #include "joint_combine.h"
 #include "random.h"
 #include "tools.h"
@@ -4451,6 +4452,11 @@ void bayes_stat(world_fmt *world, data_fmt *data)
 #endif
     FPRINTF(world->outfile,"\n\n\nBayesian estimates\n");
     FPRINTF(world->outfile,"==================\n\n");
+    {
+      char line[LINESIZE];
+      if (conv_summary(world, line, sizeof(line)))
+        FPRINTF(world->outfile,"%s\n\n", line);
+    }
     // These columns are HPD (highest posterior density) interval bounds from
     // calc_hpd_credibility(), NOT percentiles: they are found by thresholding
     // the density and walking outward from the mode. For skewed or multimodal

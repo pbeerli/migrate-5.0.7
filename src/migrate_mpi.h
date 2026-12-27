@@ -45,6 +45,7 @@
 /* above any locus+1 tag (data sets reach 10000 loci); reply of
    mpi_collect_heat_worker() */
 #define HEATTAG 900000
+#define CONVTAG 920000
 
 typedef struct _filedb_fmt {
 	FILE *file;
@@ -86,6 +87,7 @@ extern int profiledone;
 #define MIGMPI_JC 14   /* joint multi-locus combination: evaluate this rank's loci */
 #define MIGMPI_HEAT 15 /* average temperatures of the heated chains */
 #define MIGMPI_GELMAN 16 /* per-locus Gelman-Rubin summary */
+#define MIGMPI_CONV 17 /* convergence of the replicates of each locus */
 #ifdef MPI
 
 #ifndef PTHREADS
@@ -169,6 +171,8 @@ extern long pack_gelman_buffer (MYREAL **buffer, world_fmt * world,
 extern void unpack_gelman_buffer (MYREAL *buffer, world_fmt * world,
                                   long locus, long maxrep, long numpop);
 extern void mpi_collect_heat_worker (world_fmt * world);
+extern void mpi_collect_conv_master (world_fmt * world);
+extern void mpi_collect_conv_worker (world_fmt * world);
 
 
 extern void mpi_gradient_master (nr_fmt * nr, world_fmt * world, int *who);

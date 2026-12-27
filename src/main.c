@@ -48,6 +48,7 @@
 #include "assignment.h"
 #include "autotune.h"
 #include "bayes.h"
+#include "convergence.h"
 #include "data.h"
 #include "growth.h"
 #include "mlalpha.h"
@@ -668,6 +669,10 @@ main (int argc, char **argv)
     // printing main results
     if (myID == MASTER)
       {
+#ifdef MPI
+	mpi_collect_conv_master (EARTH);   /* its summary stands above the estimates */
+#endif
+	conv_warn (EARTH);
 	bayes_stat (EARTH,data);	   
 	get_seqerror(EARTH,options);
 #ifdef MPI
@@ -688,6 +693,8 @@ main (int argc, char **argv)
 	if (options->gelman && options->replicate && options->replicatenum > 0)
 	  mpi_results_master (MIGMPI_GELMAN, EARTH, EARTH->maxreplicate, unpack_gelman_buffer);
 #endif
+	pdf_print_convergence_table (EARTH);
+	conv_print (EARTH->outfile, EARTH);
 	pdf_print_gelman_rubin_table(EARTH);
 	print_gelman_rubin_outfile(EARTH->outfile, EARTH);
 	/* the temperatures for the report; under MPI before mpi_send_stop()
@@ -1523,6 +1530,7 @@ condense_time (world_fmt * world, long *step, long *j, MYREAL * accepted,
 	    }
 	  bayes_save (world, *step * world->options->lincr);
 	  jc_record_sample (world); /* joint multi-locus combination */
+	  conv_record_sample (world); /* convergence of the replicates */
 	  store_events(world, world->treetimes, world->numpop, rep);
 	  *accepted += *j;
 	  return;
@@ -1748,11 +1756,13 @@ run_locus (world_fmt ** universe, int usize, option_fmt * options,
   memset(EARTH->convergence->chain_means,0, (size_t) (maxreplicate * convergence_len) * sizeof(MYREAL));
   memset(EARTH->convergence->chain_s,0, (size_t) (maxreplicate * convergence_len) * sizeof(MYREAL));
   memset(EARTH->convergence->gelmanmeanmaxR,0,(size_t) (maxreplicate * maxreplicate) * sizeof(MYREAL));
+  conv_locus_begin (EARTH, maxreplicate);
   for (replicate = 0; replicate < maxreplicate; replicate++)
     {
       EARTH->convergence->rep_firstrow = EARTH->bayes->numparams;
       run_replicate (locus, replicate, universe, options, data,
 		     localheating_pool, usize, treefilepos, Gmax);
+      conv_replicate_end (EARTH, replicate);
       if(EARTH->cold && EARTH->options->replicatenum > 0)
 	{
 	  /* the samples are needed in memory; with bayes-allfile they go to
@@ -1786,6 +1796,7 @@ run_locus (world_fmt ** universe, int usize, option_fmt * options,
       EARTH->convergence->locus_gelmanmaxRall[locus] = EARTH->convergence->gelmanmaxRall;
       EARTH->convergence->locus_gelman_valid[locus] = TRUE;
     }
+  conv_locus_end (EARTH, locus);
   /* locus checkpoint: the marginal-likelihood sums of this finished locus
      (recover=YES restores them, marginallike.c) */
   ckpt_write_locus (EARTH, options, locus);
@@ -2213,6 +2224,7 @@ run_replicate (long locus,
     EARTH->repkind = SINGLECHAIN;
     EARTH->replicate = replicate;
     EARTH->averageheat_weight++; /* see migration.h */
+    conv_replicate_begin (EARTH);
 
     if (options->checkpointing)
       {
