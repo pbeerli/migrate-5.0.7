@@ -2178,6 +2178,35 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
   const double *tlr = R + JC_SH_TL (ly);
   long i, k, p, q, nc;
   double u = R[2], cut[64 + JC_MAXSEGCUT];
+  /* the splits whose crossings move: between which times, how many
+     (negative: from c0 to a younger c), and the populations they touch */
+  double mlo[64], mhi[64], mn[64], ecut[128];
+  long mk[64], na = 0, ne = 0, tp[64], nt = 0;
+  boolean touched[64];
+  double add[64];
+  for (p = 0; p < P; p++)
+    {
+      touched[p] = FALSE;
+      add[p] = 0.0;
+    }
+  for (k = 0; k < K && k < 64; k++)
+    {
+      const double *Sk = R + JC_SH_SPLIT (k);
+      if (Sk[2] == 0.0)
+        continue;
+      ecut[ne++] = Sk[3];
+      ecut[ne++] = c[k];
+      if (Sk[3] == c[k])
+        continue;
+      mlo[na] = Sk[3] < c[k] ? Sk[3] : c[k];
+      mhi[na] = Sk[3] < c[k] ? c[k] : Sk[3];
+      mn[na] = Sk[3] < c[k] ? Sk[2] : -Sk[2];
+      mk[na++] = k;
+      touched[ly->split_to[k]] = touched[ly->split_from[k]] = TRUE;
+    }
+  for (p = 0; p < P; p++)
+    if (touched[p])
+      tp[nt++] = p;
   for (p = 0; p < NS * P; p++)
     dK[p] = dS[p] = 0.0;
   if (dG != NULL)
@@ -2187,15 +2216,21 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
     {
       const double v = tlr[i * (1 + P)];
       const double *cnt = tlr + i * (1 + P) + 1;
-      nc = 0;
-      for (k = 0; k < K && nc < 62; k++)
-        {
-          const double *Sk = R + JC_SH_SPLIT (k);
-          if (Sk[2] == 0.0)
-            continue;
-          if (Sk[3] > u && Sk[3] < v) cut[nc++] = Sk[3];
-          if (c[k] > u && c[k] < v) cut[nc++] = c[k];
+      if (dG == NULL)
+        {   /* an interval no crossing moves through does not change */
+          for (q = 0; q < na; q++)
+            if (mlo[q] < v && mhi[q] > u)
+              break;
+          if (q == na)
+            {
+              u = v;
+              continue;
+            }
         }
+      nc = 0;
+      for (k = 0; k < ne && nc < 62; k++)
+        if (ecut[k] > u && ecut[k] < v)
+          cut[nc++] = ecut[k];
       for (k = 1; k < NS && nc < 62 + JC_MAXSEGCUT; k++)   /* skyline segment boundaries */
         if (ly->segt[k] > u && ly->segt[k] < v)
           cut[nc++] = ly->segt[k];
@@ -2216,25 +2251,18 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
           const double b = cut[q], len = b - a, m = 0.5 * (a + b);
           if (len > 0.0)
             {
-              double add[64];
-              for (p = 0; p < P; p++)
-                add[p] = 0.0;
-              for (k = 0; k < K; k++)
-                {
-                  const double *Sk = R + JC_SH_SPLIT (k);
-                  double sgn = 0.0;
-                  if (Sk[2] == 0.0)
-                    continue;
-                  if (Sk[3] <= m && m < c[k])
-                    sgn = 1.0;
-                  else if (c[k] <= m && m < Sk[3])
-                    sgn = -1.0;
-                  add[ly->split_to[k]] += Sk[2] * sgn;
-                  add[ly->split_from[k]] -= Sk[2] * sgn;
-                }
+              long t;
+              for (t = 0; t < nt; t++)
+                add[tp[t]] = 0.0;
+              for (k = 0; k < na; k++)
+                if (mlo[k] <= m && m < mhi[k])
+                  {
+                    add[ly->split_to[mk[k]]] += mn[k];
+                    add[ly->split_from[mk[k]]] -= mn[k];
+                  }
               const long o = NS > 1 ? jc_seg (ly, m) * P : 0;
-              for (p = 0; p < P; p++)
-                if (add[p] != 0.0)
+              for (t = 0; t < nt; t++)
+                if (add[p = tp[t]] != 0.0)
                   {
                     const double n0 = cnt[p], n1 = cnt[p] + add[p];
                     const double g = gp != NULL ? gp[p] : 0.0;
@@ -2273,6 +2301,71 @@ jc_sharp_delta (const jc_layout *ly, const double *R, const double *c, const dou
           }
     }
 }
+
+/* The changes of one stored genealogy for its last two sets of split times
+   and growth rates: the chain's state and its pending proposal, so neither
+   an accepted nor a rejected proposal needs the timeline again, and a new
+   Theta or M never does. jc_shc: the slots of the genealogy being evaluated
+   (jc_shc_width() doubles, zeroed at first); NULL: no memo. A slot: age (0:
+   empty, 1: older, 2: newer), c, gp, dK, dS, dG (with gates) */
+static double *jc_shc = NULL;
+
+static long
+jc_shc_width (const jc_layout *ly)
+{
+  if (!ly->sharp || !ly->rb)
+    return 0;
+  return 2 * (1 + ly->nsplit + ly->numpop + 2 * ly->nseg * ly->numpop + (ly->ngate > 0 ? ly->numpop2 : 0));
+}
+
+static void
+jc_sharp_delta_memo (const jc_layout *ly, const double *R, const double *c, const double *gp, double *dK,
+                     double *dS, double *dG)
+{
+  if (jc_shc == NULL)
+    {
+      jc_sharp_delta (ly, R, c, gp, dK, dS, dG);
+      return;
+    }
+  const size_t nc = (size_t) ly->nsplit, P = (size_t) ly->numpop, nk = (size_t) (ly->nseg * ly->numpop);
+  if (!jc_sharp_ok (ly, R, c))
+    {   /* outside the windows: JC_DOUT in jc_sharp_term(), the rest is not
+           seen (jc_local_propose() computes it when the row enters) */
+      memset (dK, 0, nk * sizeof (double));
+      memset (dS, 0, nk * sizeof (double));
+      if (dG != NULL)
+        memset (dG, 0, (size_t) ly->numpop2 * sizeof (double));
+      return;
+    }
+  const long w = jc_shc_width (ly) / 2;
+  long i;
+  double *s = NULL;
+  for (i = 0; i < 2 && s == NULL; i++)
+    {
+      double *x = jc_shc + i * w;
+      if (x[0] > 0.0 && memcmp (x + 1, c, nc * sizeof (double)) == 0
+          && memcmp (x + 1 + nc, gp, P * sizeof (double)) == 0)
+        s = x;
+    }
+  if (s == NULL)
+    {
+      s = jc_shc[0] <= jc_shc[w] ? jc_shc : jc_shc + w;   /* the older one */
+      memcpy (s + 1, c, nc * sizeof (double));
+      memcpy (s + 1 + nc, gp, P * sizeof (double));
+      double *k = s + 1 + nc + P;
+      jc_sharp_delta (ly, R, c, gp, k, k + nk, ly->ngate > 0 ? k + 2 * nk : NULL);
+    }
+  double *o = s == jc_shc ? jc_shc + w : jc_shc;
+  s[0] = 2.0;
+  if (o[0] > 0.0)
+    o[0] = 1.0;
+  const double *k = s + 1 + nc + P;
+  memcpy (dK, k, nk * sizeof (double));
+  memcpy (dS, k + nk, nk * sizeof (double));
+  if (dG != NULL)
+    memcpy (dG, k + 2 * nk, (size_t) ly->numpop2 * sizeof (double));
+}
+
 
 /* totals over the skyline segments of per-segment changes (into t) */
 static void
@@ -2435,7 +2528,7 @@ jc_sharp_term (const jc_layout *ly, const double *st, const double *phi, double 
   for (p = 0; p < ly->numpop; p++)
     gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
   double dG[JC_SHMAX];
-  jc_sharp_delta (ly, R, c, gp, dK, dS, ly->ngate > 0 ? dG : NULL);
+  jc_sharp_delta_memo (ly, R, c, gp, dK, dS, ly->ngate > 0 ? dG : NULL);
   for (p = 0; p < ly->numpop; p++)
     if (ly->sharp_pu[p])
       for (k = 0; k < ly->nseg; k++)
@@ -3397,9 +3490,12 @@ typedef struct
   long *ax, na;    /* the active rows (skipping negligible genealogies) */
   double sin, m0;  /* the inactive rows: sum exp(cur - m0) at the last refresh */
   double *h;       /* per split: bandwidth of the split-time smoothing (0: none) */
+  double *win;     /* sharp splits: per row and split the window of its time (jc_local_windows()) */
   double *fa, *fb; /* fast units (jc_local_fast()): per unit u its two row
                       statistics as columns, fa[u * n + row] */
   double *imu, *lmu; /* n: 1 / mu and log mu of each row */
+  double *shc;     /* sharp splits: n x shcw, the memo of jc_sharp_delta_memo() */
+  long shcw;
 } jc_locus;
 
 /* Smoothing of the split-time terms (MIGRATE_JC_SMOOTH=FLOOR or KERNEL; off
@@ -3593,7 +3689,7 @@ jc_pop_term_phi (const jc_layout *ly, const double *st, long pop, const double *
         c[k] = phi[ly->split_pmu[k]];
       for (p = 0; p < ly->numpop; p++)
         gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-      jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
+      jc_sharp_delta_memo (ly, st + ly->off_R, c, gp, dK, dS, NULL);
       for (k = 0; k < ly->nseg; k++)
         dA += dK[k * ly->numpop + pop];
     }
@@ -3668,7 +3764,7 @@ jc_seg_sharp_dA (const jc_layout *ly, const double *st, long pop, long sg, const
     c[k] = phi[ly->split_pmu[k]];
   for (p = 0; p < ly->numpop; p++)
     gp[p] = ly->pop_slot[p] >= 0 ? phi[ly->slot_param[ly->pop_slot[p]]] : 0.0;
-  jc_sharp_delta (ly, st + ly->off_R, c, gp, dK, dS, NULL);
+  jc_sharp_delta_memo (ly, st + ly->off_R, c, gp, dK, dS, NULL);
   return dK[sg * ly->numpop + pop];
 }
 
@@ -4051,6 +4147,141 @@ jc_logtrapz (const double *v, const double *x, long n)
   double r = jc_logsumexp (acc, n - 1);
   myfree (acc);
   return r;
+}
+
+/* The integral over a Theta without growth,
+     N(c, A) = log int prior(x) (2/x)^c exp(-A/x) dx,
+   depends on the genealogy only through its c coalescences and the
+   coalescence integral A (times relative to the rate: A/mu). The split
+   integral of a genealogy (sharp splits) asks for it hundreds of times for
+   every Theta, although a split moves two or three of them, and each took
+   600 exponentials and logarithms: nearly all of the 22 minutes that the
+   preparation of 100 loci needed (2026-12-30). N is smooth in log A: values
+   and slopes are kept on a grid of log A, filled when needed, and
+   interpolated (cubic Hermite, error below 1e-8). Same trapezoid rule as
+   jc_logtrapz(). MIGRATE_JC_NORMCHECK=1 compares every value. */
+#define JC_TNH 0.02          /* grid step in log A */
+#define JC_TNN 2400          /* steps: 48 units of log A */
+#define JC_TNLO (-36.0)      /* smallest log A */
+#define JC_TNC 128           /* counts at most */
+#define JC_TNBIG 1e5         /* A / largest Theta above this: no interpolation */
+typedef struct
+{
+  double *lw, *lx, *ix;      /* log weight x prior, log x, 1/x of the grid */
+  double xmax;
+  double **tab;              /* per count: value and slope at the nodes (nan: not yet) */
+} jc_tnorm;
+static jc_tnorm *jc_tn = NULL;
+static long jc_tn_n = 0;
+
+/* forget the tables (new grids or priors) */
+static void
+jc_tnorm_reset (void)
+{
+  long p, c;
+  for (p = 0; p < jc_tn_n; p++)
+    if (jc_tn[p].lw != NULL)
+      {
+        for (c = 0; c < JC_TNC; c++)
+          myfree (jc_tn[p].tab[c]);
+        myfree (jc_tn[p].tab);
+        myfree (jc_tn[p].lw);
+        myfree (jc_tn[p].lx);
+        myfree (jc_tn[p].ix);
+      }
+  myfree (jc_tn);
+  jc_tn = NULL;
+  jc_tn_n = 0;
+}
+
+/* N(c, A) by the trapezoid rule; *slope (or NULL): dN / dlog A */
+static double
+jc_tnorm_direct (const jc_tnorm *T, double c, double A, double *slope)
+{
+  double v[JC_GRID], mx = -HUGE_VAL, s = 0.0, d = 0.0;
+  long g;
+  for (g = 0; g < JC_GRID; g++)
+    {
+      v[g] = T->lw[g] + c * (LOG2 - T->lx[g]) - A * T->ix[g];
+      if (v[g] > mx)
+        mx = v[g];
+    }
+  if (slope != NULL)
+    *slope = 0.0;
+  if (!(mx > -HUGE_VAL))
+    return -HUGE_VAL;
+  for (g = 0; g < JC_GRID; g++)
+    if (v[g] - mx > -745.0)
+      {
+        const double e = exp (v[g] - mx);
+        s += e;
+        d += e * T->ix[g];
+      }
+  if (slope != NULL)
+    *slope = -A * d / s;
+  return mx + log (s);
+}
+
+/* log int prior(x) (2/(mu x))^c exp(-A/(mu x)) dx for Theta parameter p with
+   the grid x and the log prior lp */
+static double
+jc_theta_norm (long np, long p, const double *x, const double *lp, double c, double A, double mu)
+{
+  jc_tnorm *T;
+  const double a = A / mu;
+  double v;
+  long g;
+  if (jc_tn == NULL)
+    {
+      jc_tn = (jc_tnorm *) mycalloc ((size_t) np, sizeof (jc_tnorm));
+      jc_tn_n = np;
+    }
+  T = jc_tn + p;
+  if (T->lw == NULL)
+    {
+      T->lw = (double *) mycalloc (JC_GRID, sizeof (double));
+      T->lx = (double *) mycalloc (JC_GRID, sizeof (double));
+      T->ix = (double *) mycalloc (JC_GRID, sizeof (double));
+      T->tab = (double **) mycalloc (JC_TNC, sizeof (double *));
+      for (g = 0; g < JC_GRID; g++)
+        {
+          const double w = 0.5 * ((g + 1 < JC_GRID ? x[g + 1] : x[g]) - (g > 0 ? x[g - 1] : x[g]));
+          T->lw[g] = w > 0.0 && x[g] > 0.0 ? lp[g] + log (w) : -HUGE_VAL;
+          T->lx[g] = x[g] > 0.0 ? log (x[g]) : 0.0;
+          T->ix[g] = x[g] > 0.0 ? 1.0 / x[g] : 0.0;
+          if (x[g] > T->xmax)
+            T->xmax = x[g];
+        }
+    }
+  const double la = a > 0.0 ? log (a) : -HUGE_VAL;
+  const long ic = (long) c;
+  if (!(la > JC_TNLO) || la >= JC_TNLO + JC_TNN * JC_TNH || a > JC_TNBIG * T->xmax || (double) ic != c || ic < 0
+      || ic >= JC_TNC)
+    v = jc_tnorm_direct (T, c, a, NULL);
+  else
+    {
+      const double u = (la - JC_TNLO) / JC_TNH;
+      long i = (long) u, j;
+      double *t = T->tab[ic];
+      if (i > JC_TNN - 1)
+        i = JC_TNN - 1;
+      if (t == NULL)
+        {
+          t = T->tab[ic] = (double *) mycalloc (2 * (JC_TNN + 1), sizeof (double));
+          for (j = 0; j <= JC_TNN; j++)
+            t[2 * j] = NAN;
+        }
+      for (j = i; j <= i + 1; j++)
+        if (isnan (t[2 * j]))
+          t[2 * j] = jc_tnorm_direct (T, c, exp (JC_TNLO + JC_TNH * (double) j), &t[2 * j + 1]);
+      const double f = u - (double) i, f2 = f * f, f3 = f2 * f;
+      if (isfinite (t[2 * i]) && isfinite (t[2 * i + 2]))
+        v = (2.0 * f3 - 3.0 * f2 + 1.0) * t[2 * i] + (f3 - 2.0 * f2 + f) * JC_TNH * t[2 * i + 1]
+          + (3.0 * f2 - 2.0 * f3) * t[2 * i + 2] + (f3 - f2) * JC_TNH * t[2 * i + 3];
+      else
+        v = jc_tnorm_direct (T, c, a, NULL);
+    }
+  return v - c * log (mu);
 }
 
 /* divergence-order TREE/RANK: TRUE when no group is older than its parent group
@@ -4951,6 +5182,29 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
   for (p = 0; p < numpop; p++)
     if (active[p] && !xpop[p] && p != gx && !sharedg[p] && !(ly->pop_slot[p] >= 0 && ly->rep[p] == p) && !jc_sky_param (ly, p))
       {
+        double cs = 0.0, As = 0.0;
+        boolean plain = mu > 0.0;   /* no growth in the group */
+        for (pop = 0; pop < numpop; pop++)
+          if (ly->rep[pop] == p)
+            {
+              cs += st[ly->off_c + pop];
+              As += st[ly->off_K + pop];
+              if (ly->pop_slot[pop] >= 0)
+                plain = FALSE;
+            }
+        static int check = -1;
+        double vt = 0.0;
+        if (check < 0)
+          check = getenv ("MIGRATE_JC_NORMCHECK") != NULL ? 1 : getenv ("MIGRATE_JC_NORMOLD") != NULL ? 2 : 0;
+        if (plain && isfinite (As) && check < 2)
+          {
+            vt = jc_theta_norm (numpop, p, tgrid + p * JC_GRID, tpri + p * JC_GRID, cs, As, mu);
+            if (!check)
+              {
+                lz += vt;
+                continue;
+              }
+          }
         for (g = 0; g < JC_GRID; g++)
           {
             v[g] = tpri[p * JC_GRID + g];
@@ -4958,7 +5212,21 @@ jc_log_normalizer (const jc_layout *ly, const boolean *active,
               if (ly->rep[pop] == p)
                 v[g] += jc_pop_term (ly, st, pop, tgrid[p * JC_GRID + g], 0.0, mu, NAN);
           }
-        lz += jc_logtrapz (v, tgrid + p * JC_GRID, JC_GRID);
+        const double vd = jc_logtrapz (v, tgrid + p * JC_GRID, JC_GRID);
+        lz += vd;
+        if (check == 1 && plain && isfinite (As))
+          {
+            static double worst = 0.0;
+            static long nck = 0;
+            const double d = vd == vt ? 0.0 : fabs (vd - vt);
+            nck++;
+            if (!(d <= worst) || nck % 1000000 == 0)
+              {
+                worst = d > worst || isnan (d) ? d : worst;
+                fprintf (stderr, "JCNORMCHECK %ld: largest difference %g (c %g A %g: %.12g, direct %.12g)\n", nck, worst,
+                         cs, As, vt, vd);
+              }
+          }
       }
   myfree (xpop);
   /* M parameters: all entries that share it (xNm ones are done above) */
@@ -7003,6 +7271,7 @@ typedef struct
   boolean skipon;    /* ... now: only in the sampling phase of a chain at beta = 1 */
   long rint;         /* proposals between refreshes (adapted) */
   long nprop;        /* proposals since the last refresh */
+  long uwin;         /* sharp splits: the unit of the windows (jc_local_windows()), -1: none */
   double *newall;    /* block proposal: nl x maxn x nunit, every unit */
   long naccept;      /* accepted steps since the sums were last recomputed */
   long incr;         /* more terms than this: sums updated by differences */
@@ -7030,7 +7299,10 @@ jc_local_free (jc_local *J)
       myfree (J->L[l].cur);
       myfree (J->L[l].logz);
       myfree (J->L[l].unit);
+      if (J->L[l].shc != NULL)
+        myfree (J->L[l].shc);
       myfree (J->L[l].h);
+      myfree (J->L[l].win);
       myfree (J->L[l].fa);
       myfree (J->L[l].fb);
       myfree (J->L[l].imu);
@@ -7229,6 +7501,68 @@ jc_local_fast (jc_local *J)
     }
 }
 
+/* Sharp splits: a genealogy outside the windows of its crossings has no
+   weight, whatever the other parameters are, but every proposal evaluated
+   all its terms, each with a test of the windows read from the long rows
+   (2026-12-30). The windows of all rows are kept together, three numbers
+   per split: lowest and highest time and whether the split has to stay below
+   its parent. jc_local_propose() tests them first and leaves the rows
+   outside alone; their terms are computed when they enter.
+   MIGRATE_JC_ROWSKIP=0 turns it off. */
+static void
+jc_local_windows (jc_local *J)
+{
+  const jc_layout *ly = &J->ly;
+  const char *e = getenv ("MIGRATE_JC_ROWSKIP");
+  long l, s, k, u;
+  J->uwin = -1;
+  if (!ly->sharp || ly->ml || (e != NULL && atol (e) == 0))
+    return;
+  for (u = 0; u < J->U.n; u++)
+    if (J->U.kind[u] == JC_U_SPLITRB)
+      J->uwin = u;
+  if (J->uwin < 0)
+    return;
+  for (l = 0; l < J->nl; l++)
+    {
+      jc_locus *Ll = &J->L[l];
+      Ll->win = (double *) mycalloc ((size_t) (3 * ly->nsplit * Ll->n + 1), sizeof (double));
+      for (s = 0; s < Ll->n; s++)
+        for (k = 0; k < ly->nsplit; k++)
+          {
+            const double *R = Ll->st + s * ly->nrow + ly->off_R, *Sk = R + JC_SH_SPLIT (k);
+            double *w = Ll->win + 3 * (s * ly->nsplit + k);
+            if (R[0] == -1.0)   /* no crossings: always inside */
+              {
+                w[0] = -HUGE_VAL;
+                w[1] = HUGE_VAL;
+              }
+            else if (R[0] < 0.0)   /* never */
+              {
+                w[0] = HUGE_VAL;
+                w[1] = -HUGE_VAL;
+              }
+            else
+              {
+                w[0] = Sk[0];
+                w[1] = Sk[2] == 0.0 ? HUGE_VAL : Sk[1];
+                w[2] = Sk[2] != 0.0 && Sk[4] > 0.0 && ly->sharp_par[k] >= 0 ? 1.0 : 0.0;
+              }
+          }
+    }
+}
+
+/* jc_sharp_ok() from the window table; c: the split times */
+static boolean
+jc_row_inside (const jc_layout *ly, const double *w, const double *c)
+{
+  long k;
+  for (k = 0; k < ly->nsplit; k++, w += 3)
+    if (c[k] < w[0] || c[k] > w[1] || (w[2] > 0.0 && c[k] > c[ly->sharp_par[k]]))
+      return FALSE;
+  return TRUE;
+}
+
 /* per proposal: the value of fast unit u at phi, as log v (or log x) and
    1 / v (or x); FALSE: minus infinity on every row */
 static boolean
@@ -7261,6 +7595,9 @@ jc_fast_term (const jc_locus *Ll, int kind, long u, long s, double a, double b)
     return fa * (LOG2 - Ll->lmu[s] - a) - fb * Ll->imu[s] * b;
   return (fa > 0.0 ? fa * a : 0.0) - b * fb * Ll->imu[s];
 }
+
+/* the memo slots of row s (NULL: none) */
+#define JC_SHC(Ll, s) ((Ll)->shc != NULL ? (Ll)->shc + (s) * (Ll)->shcw : NULL)
 
 /* the log Z cache entry of row sidx of locus L (NULL: none) */
 static double *
@@ -7315,6 +7652,7 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
 {
   long l, p, s, g, i;
   memset (J, 0, sizeof (*J));
+  jc_tnorm_reset ();
   jc_layout_make (world, &J->ly);
   const jc_layout *ly = &J->ly;
   const long numpop = ly->numpop;
@@ -7489,6 +7827,8 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
       Ll->cur = (double *) mycalloc ((size_t) Ll->n, sizeof (double));
       Ll->logz = (double *) mycalloc ((size_t) Ll->n, sizeof (double));
       Ll->unit = (double *) mycalloc ((size_t) (Ll->n * (nu > 0 ? nu : 1)), sizeof (double));
+      Ll->shcw = getenv ("MIGRATE_JC_NOMEMO") == NULL ? jc_shc_width (ly) : 0;   /* a test switch */
+      Ll->shc = Ll->shcw > 0 ? (double *) mycalloc ((size_t) (Ll->n * Ll->shcw), sizeof (double)) : NULL;
       for (sidx = 0; sidx < Ll->n; sidx++)
         {
           const double *st = Ll->st + sidx * ly->nrow;
@@ -7511,11 +7851,13 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
               if (zc != NULL)
                 *zc = Ll->logz[sidx];
             }
+          jc_shc = JC_SHC (Ll, sidx);
           for (u = 0; u < nu; u++)
             {
               un[u] = jc_unit_term (ly, &J->U, u, st, JC_SP (Ll, sidx), phi, st[ly->off_mu]);
               v += un[u];
             }
+          jc_shc = NULL;
           Ll->cur[sidx] = v - Ll->logz[sidx];
           if (jc_growth_unresolved (ly, st))
             J->nunres += 1.0;
@@ -7618,6 +7960,7 @@ jc_local_setup (world_fmt *world, jc_local *J, const long *loci, long nloci, con
   myfree (tgrid); myfree (tpri); myfree (tgrid_s); myfree (tpri_s); myfree (gpri);
   jc_divquad_free (&dq);
   jc_local_fast (J);
+  jc_local_windows (J);
   return total;
 }
 
@@ -7638,11 +7981,13 @@ jc_local_refresh (jc_local *J, const double *phi)
         {
           const double *st = Ll->st + sidx * J->ly.nrow;
           double *un = Ll->unit + sidx * nu, v = 0.0;
+          jc_shc = JC_SHC (Ll, sidx);
           for (u = 0; u < nu; u++)
             {
               un[u] = jc_unit_term (&J->ly, &J->U, u, st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
               v += un[u];
             }
+          jc_shc = NULL;
           Ll->cur[sidx] = v - Ll->logz[sidx];
           if (Ll->cur[sidx] > mx)
             mx = Ll->cur[sidx];
@@ -7719,8 +8064,13 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
   double *fb_ = (double *) mycalloc ((size_t) (nd + 1), sizeof (double));
   for (u = 0; u < nu; u++)
     map[u] = -1;
+  long urb = -1;   /* the sharp-split unit, if it depends on p */
   for (k = 0; k < nd; k++)
-    map[dep[k]] = k;
+    {
+      map[dep[k]] = k;
+      if (J->U.kind[dep[k]] == JC_U_SPLITRB && J->ly.sharp)
+        urb = dep[k];
+    }
   J->pending = p;
   for (l = 0; l < J->nl; l++)
     {
@@ -7737,13 +8087,25 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
           if (fk[k])
             fok[k] = jc_fast_const (&J->ly, &J->U, dep[k], phi, &fa_[k], &fb_[k]);
         }
+      double ct[64];
+      const boolean win = J->uwin >= 0 && Ll->win != NULL;
+      for (k = 0; k < J->ly.nsplit && win; k++)
+        ct[k] = phi[J->ly.split_pmu[k]];
       for (q = 0; q < Ll->na; q++)
         {
           sidx = Ll->ax[q];
-          const double *st = Ll->st + sidx * J->ly.nrow;
           const double *un = Ll->unit + sidx * nu;
           double *nws = nw + sidx * nd;
           double v = 0.0;
+          if (win && !jc_row_inside (&J->ly, Ll->win + 3 * sidx * J->ly.nsplit, ct))
+            {   /* no weight; its other terms wait until it enters */
+              for (k = 0; k < nd; k++)
+                nws[k] = dep[k] == J->uwin ? JC_DOUT : un[dep[k]];
+              nc[sidx] = JC_DOUT;
+              continue;
+            }
+          const double *st = Ll->st + sidx * J->ly.nrow;
+          jc_shc = JC_SHC (Ll, sidx);
           for (k = 0; k < nd; k++)
             {
               if (J->anyfast && fk[k])
@@ -7761,6 +8123,15 @@ jc_local_propose (jc_local *J, double *phi, long p, double x)
               else
                 nws[k] = jc_unit_term (&J->ly, &J->U, dep[k], st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
             }
+          if (urb >= 0 && jc_shc != NULL && Ll->unit[sidx * nu + urb] <= 0.1 * JC_DOUT && nws[map[urb]] > 0.1 * JC_DOUT)
+            {   /* the row enters its windows: its other terms were not
+                   maintained outside (jc_sharp_delta_memo()). They do not
+                   depend on phi[p], so they hold whether p is accepted or not */
+              for (u = 0; u < nu; u++)
+                if (map[u] < 0)
+                  Ll->unit[sidx * nu + u] = jc_unit_term (&J->ly, &J->U, u, st, JC_SP (Ll, sidx), phi, st[J->ly.off_mu]);
+            }
+          jc_shc = NULL;
           if (nu > J->incr)
             {   /* many terms: the difference, unless a term is (near) a
                    sentinel or minus infinity, where it would swallow the rest */
@@ -7821,11 +8192,13 @@ jc_local_propose_block (jc_local *J, const double *phi, const double *phin)
           sidx = Ll->ax[q];
           const double *st = Ll->st + sidx * J->ly.nrow;
           double v = 0.0;
+          jc_shc = JC_SHC (Ll, sidx);
           for (u = 0; u < nu; u++)
             {
               nw[sidx * nu + u] = jc_unit_term (&J->ly, &J->U, u, st, JC_SP (Ll, sidx), phin, st[J->ly.off_mu]);
               v += nw[sidx * nu + u];
             }
+          jc_shc = NULL;
           nc[sidx] = v - Ll->logz[sidx];
         }
       J->newlterm[l] = jc_lterm_active (Ll, nc);
@@ -7953,7 +8326,9 @@ jc_local_boot (jc_local *J, const double *pts, long K, long B, double *D)
         for (s = 0; s < n; s++)
           {
             const double *st = Ll->st + s * ly->nrow;
+            jc_shc = JC_SHC (Ll, s);
             t[s * K + k] = jc_full_term (ly, J->active, st, JC_SP (Ll, s), pts + k * ly->nphi, st[ly->off_mu]) - Ll->logz[s];
+            jc_shc = NULL;
           }
       for (k = 0; k < K; k++)
         {

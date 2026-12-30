@@ -50,6 +50,7 @@ $Id: world.c 2169 2013-08-24 19:02:04Z beerli $
 #include "growth.h"
 #include "mlalpha.h"
 #include "bayes.h"
+#include "mlf_hastings.h"
 #include "windowupdate.h"
 #include "laguerre.h"
 #include "options.h"
@@ -1408,6 +1409,8 @@ free_world(world_fmt *world, option_fmt *options)
     long maxnum;
 #endif
     long sumloc = world->loci > 1 ? 1 : 0;
+    probg_parts_free (world);
+    mlh_parts_free (world);
     // timevector is already freed in mcmc1.c
 
     // Final release of the reused tree-proposal scratchpad (ported from

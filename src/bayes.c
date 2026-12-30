@@ -180,6 +180,7 @@ void recalc_timelist (world_fmt * world, MYREAL new_ratio , MYREAL old_ratio);
 void handle_averages(char representant, MYREAL newparam, long which, long numpop, char *custm2,  MYREAL * param);
 
 MYREAL probg_treetimes_local(world_fmt* world, timelist_fmt * treetimes);
+MYREAL probg_parts(world_fmt *world, timelist_fmt *treetimes);
 
 /// \brief set param within min max
 ///
@@ -527,7 +528,359 @@ MYREAL probg_treetimes(world_fmt* world)
         return mlh_probg_treetimes(world);
 #endif
       }
-    return probg_treetimes_local(world, world->treetimes);
+    return probg_parts(world, world->treetimes);
+}
+
+/* the immigration routes of every population with a nonzero rate and their
+   rates, once per density call: the waiting term of an interval used to
+   call migration_M() for all numpop - 1 routes of every population
+   (numpop^2 per interval; mostly fixed zeros in stepping-stone models).
+   Skipped routes contribute exactly 0, so the sums are unchanged. */
+static void probg_routes(world_fmt *world, const MYREAL *geo, long **route, long **nroute, MYREAL **mval)
+{
+  static long *r = NULL, *nr = NULL;
+  static MYREAL *mv = NULL;
+  static long alloc = 0;
+  long pop, pop2;
+  if (alloc < world->numpop2)
+    {
+      r = (long *) myrealloc (r, sizeof (long) * (size_t) world->numpop2);
+      nr = (long *) myrealloc (nr, sizeof (long) * (size_t) world->numpop2);
+      mv = (MYREAL *) myrealloc (mv, sizeof (MYREAL) * (size_t) world->numpop2);
+      alloc = world->numpop2;
+    }
+  for (pop = 0; pop < world->numpop; pop++)
+    {
+      nr[pop] = 0;
+      for (pop2 = world->mstart[pop]; pop2 < world->mend[pop]; pop2++)
+        {
+          mv[pop2] = migration_M(world, pop2, pop);
+          if (geo[pop2] * mv[pop2] != 0.0)
+            r[world->mstart[pop] + nr[pop]++] = pop2;
+        }
+    }
+  *route = r;
+  *nroute = nr;
+  *mval = mv;
+}
+
+/* The interval density of probg_treetimes_local() as a sum of independent
+   parts: one per population (its coalescences, depends on Theta and growth),
+   one per split (its waits and crossings, depends on D and S) and one for
+   migration. A parameter proposal changes one or two of them, but walked
+   over all intervals, populations and splits of the tree, twice (68% of the
+   run time with 11 populations and 5 splits, 2026-12-30). The parts are kept
+   with a copy of everything they were computed from (the time list and the
+   parameters), and a part is computed again when any of it differs, so no
+   caller has to announce a change. Not for Mittag-Leffler, splits with the
+   same two populations (one is drawn at random) and impossible states: those
+   use probg_treetimes_local(). MIGRATE_PGCHECK=1 compares every value. */
+typedef struct
+{
+  double mu, sigma, min, max;
+  long from, to;
+  boolean ok;
+  double v;
+} pg_split;
+
+typedef struct _pg_cache
+{
+  long numpop, numpop2, ns, nt, cap;   /* nt: intervals held */
+  MYREAL *t;              /* nt + 1 ages */
+  char *type;
+  long *from, *to, *k;    /* k: nt x numpop lineages */
+  boolean tree;
+  double *A;              /* per population: sum of k(k-1) dt, coalescences */
+  long *nc;
+  double *theta, *g, *coal;
+  boolean *cok;
+  long nmig;              /* migration events */
+  double *mpar, mrate, mig;
+  boolean mok;
+  pg_split *s;
+} pg_cache;
+
+static pg_cache *
+pg_make (world_fmt *world)
+{
+  pg_cache *c = (pg_cache *) mycalloc (1, sizeof (pg_cache));
+  const size_t n = (size_t) world->numpop;
+  c->numpop = world->numpop;
+  c->numpop2 = world->numpop2;
+  c->ns = world->has_speciation ? world->species_model_size : 0;
+  c->A = (double *) mycalloc (n, sizeof (double));
+  c->nc = (long *) mycalloc (n, sizeof (long));
+  c->theta = (double *) mycalloc (n, sizeof (double));
+  c->g = (double *) mycalloc (n, sizeof (double));
+  c->coal = (double *) mycalloc (n, sizeof (double));
+  c->cok = (boolean *) mycalloc (n, sizeof (boolean));
+  c->mpar = (double *) mycalloc ((size_t) world->numpop2 + 1, sizeof (double));
+  c->s = (pg_split *) mycalloc ((size_t) c->ns + 1, sizeof (pg_split));
+  return c;
+}
+
+void
+probg_parts_free (world_fmt *world)
+{
+  pg_cache *c = (pg_cache *) world->pgcache;
+  if (c == NULL)
+    return;
+  myfree (c->t);
+  myfree (c->type);
+  myfree (c->from);
+  myfree (c->to);
+  myfree (c->k);
+  myfree (c->A);
+  myfree (c->nc);
+  myfree (c->theta);
+  myfree (c->g);
+  myfree (c->coal);
+  myfree (c->cok);
+  myfree (c->mpar);
+  myfree (c->s);
+  myfree (c);
+  world->pgcache = NULL;
+}
+
+/* takes the time list into the cache; the parts stay valid when it is the
+   one they were computed from */
+static void
+pg_tree (pg_cache *c, const timelist_fmt *treetimes)
+{
+  const long nt = treetimes->T - 2, np = c->numpop;
+  const vtlist *tl = treetimes->tl;
+  boolean same = c->tree && nt == c->nt;
+  long i, p;
+  if (nt > c->cap)
+    {
+      c->cap = nt + nt / 2 + 16;
+      c->t = (MYREAL *) myrealloc (c->t, sizeof (MYREAL) * (size_t) (c->cap + 1));
+      c->type = (char *) myrealloc (c->type, sizeof (char) * (size_t) c->cap);
+      c->from = (long *) myrealloc (c->from, sizeof (long) * (size_t) c->cap);
+      c->to = (long *) myrealloc (c->to, sizeof (long) * (size_t) c->cap);
+      c->k = (long *) myrealloc (c->k, sizeof (long) * (size_t) (c->cap * np));
+    }
+  if (same && c->t[0] != tl[0].age)
+    same = FALSE;
+  c->t[0] = tl[0].age;
+  for (i = 0; i < nt; i++)
+    {
+      const vtlist *e = &tl[i + 1];
+      const char type = e->eventnode == NULL ? e->type : e->eventnode->type;
+      const long from = e->eventnode == NULL ? e->from : e->eventnode->pop;
+      const long to = e->eventnode == NULL ? e->to : e->eventnode->actualpop;
+      if (same && c->t[i + 1] == e->age && c->type[i] == type && c->from[i] == from && c->to[i] == to
+          && memcmp (c->k + i * np, e->lineages, sizeof (long) * (size_t) np) == 0)
+        continue;
+      same = FALSE;
+      c->t[i + 1] = e->age;
+      c->type[i] = type;
+      c->from[i] = from;
+      c->to[i] = to;
+      memcpy (c->k + i * np, e->lineages, sizeof (long) * (size_t) np);
+    }
+  if (same)
+    return;
+  c->nt = nt;
+  c->tree = TRUE;
+  c->mok = FALSE;
+  c->nmig = 0;
+  for (p = 0; p < np; p++)
+    {
+      c->cok[p] = FALSE;
+      c->A[p] = 0.0;
+      c->nc[p] = 0;
+    }
+  for (p = 0; p < c->ns; p++)
+    c->s[p].ok = FALSE;
+  for (i = 0; i < nt; i++)
+    {
+      const double dt = c->t[i + 1] - c->t[i];
+      const long *k = c->k + i * np;
+      for (p = 0; p < np; p++)
+        if (k[p] > 1)
+          c->A[p] += dt * (double) (k[p] * (k[p] - 1));
+      if (c->type[i] == 'i')
+        c->nc[c->to[i]]++;
+      else if (c->type[i] == 'm')
+        c->nmig++;
+    }
+}
+
+/* the coalescences of population pop */
+static double
+pg_coal (const pg_cache *c, long pop, double x, double g)
+{
+  double v = 0.0;
+  long i;
+  if (!(fabs (g) > EPSILON))
+    return -c->A[pop] / x + (double) c->nc[pop] * (LOG2 - log (x));
+  for (i = 0; i < c->nt; i++)
+    {
+      const long k = c->k[i * c->numpop + pop];
+      const double t0 = c->t[i], t1 = c->t[i + 1];
+      if (k > 1 && t1 > t0)
+        v -= (double) (k * (k - 1)) * exp (g * t0) * (expm1 (g * (t1 - t0)) / g) / x;
+      if (c->type[i] == 'i' && c->to[i] == pop)
+        v += LOG2 + g * t1 - log (x);
+    }
+  return v;
+}
+
+/* the waits and crossings of split s */
+static double
+pg_splitpart (const world_fmt *world, const pg_cache *c, species_fmt *s, double mu, double sigma)
+{
+  double v = 0.0;
+  long i;
+  for (i = 0; i < c->nt; i++)
+    {
+      const long k = c->k[i * c->numpop + s->to];
+      if (k > 0)
+        v += (double) k * (*log_prob_wait_speciate) (c->t[i], c->t[i + 1], mu, sigma, s);
+      if (c->type[i] == 'd' && c->from[i] == s->from && c->to[i] == s->to)
+        v += (*log_point_prob_speciate) (world->species_model_dist == NORMALSHORTCUT_DIST
+                                         ? (c->t[i] + c->t[i + 1]) / 2.0 : c->t[i + 1], mu, sigma, s);
+    }
+  return v;
+}
+
+/* the waits and events of all migration routes */
+static double
+pg_migration (world_fmt *world, const pg_cache *c)
+{
+  const MYREAL *geo = world->data->geo;
+  const double mu_rate = world->options->mu_rates[world->locus];
+  long *route, *nroute, i, pop, r;
+  MYREAL *mval;
+  double v = 0.0;
+  probg_routes (world, geo, &route, &nroute, &mval);
+  for (pop = 0; pop < c->numpop; pop++)
+    for (r = world->mstart[pop]; r < world->mstart[pop] + nroute[pop]; r++)
+      {
+        long gfrom, gto;
+        double gate, a = 0.0;
+        m2mm (route[r], c->numpop, &gfrom, &gto);
+        gate = species_mig_gate (world, gfrom);
+        for (i = 0; i < c->nt; i++)
+          {
+            const double end = MIN (gate, (double) c->t[i + 1]);
+            if (end > c->t[i])
+              a += (double) c->k[i * c->numpop + pop] * (end - c->t[i]);
+          }
+        v -= a * geo[route[r]] * mval[route[r]] / mu_rate;
+      }
+  for (i = 0; i < c->nt; i++)
+    if (c->type[i] == 'm')
+      {
+        const long mroute = m2mmm (c->from[i], c->to[i], c->numpop);
+        if (c->t[i + 1] > species_mig_gate (world, c->from[i]))
+          return (double) -HUGE;
+        v += log (geo[mroute] * migration_M (world, mroute, c->to[i]) / mu_rate);
+      }
+  return v;
+}
+
+MYREAL
+probg_parts (world_fmt *world, timelist_fmt *treetimes)
+{
+  static int check = -1;
+  pg_cache *c = (pg_cache *) world->pgcache;
+  const double mu_rate = world->options->mu_rates[world->locus];
+  const double theta_rate = mu_rate * world->options->inheritance_scalars[world->locus];
+  const MYREAL *param0 = world->param0;
+  double sum = 0.0;
+  long p, q;
+  boolean mig, same;
+  if (world->has_mlalpha || treetimes->T < 3)
+    return probg_treetimes_local (world, treetimes);
+  if (c != NULL && (c->numpop != world->numpop || c->ns != (world->has_speciation ? world->species_model_size : 0)))
+    {
+      probg_parts_free (world);
+      c = NULL;
+    }
+  if (c == NULL)
+    {
+      c = pg_make (world);
+      world->pgcache = c;
+    }
+  for (p = 0; p < c->ns; p++)
+    for (q = 0; q < p; q++)
+      if (world->species_model[p].from == world->species_model[q].from
+          && world->species_model[p].to == world->species_model[q].to)
+        return probg_treetimes_local (world, treetimes);
+  pg_tree (c, treetimes);
+  for (p = 0; p < c->numpop; p++)
+    {
+      const long gp = world->has_growth ? world->options->growpops[p] : 0;
+      const double x = theta_rate * param0[p], g = gp != 0 ? world->growth[gp - 1] : 0.0;
+      if (!c->cok[p] || x != c->theta[p] || g != c->g[p])
+        {
+          c->coal[p] = (c->nc[p] > 0 || c->A[p] > 0.0) ? pg_coal (c, p, x, g) : 0.0;
+          c->theta[p] = x;
+          c->g[p] = g;
+          c->cok[p] = TRUE;
+        }
+      sum += c->coal[p];
+    }
+  for (p = 0; p < c->ns; p++)
+    {
+      species_fmt *s = &world->species_model[p];
+      pg_split *e = &c->s[p];
+      const double mu = param0[s->paramindex_mu], sigma = param0[s->paramindex_sigma];
+      if (!e->ok || e->mu != mu || e->sigma != sigma || e->min != s->min || e->max != s->max
+          || e->from != s->from || e->to != s->to)
+        {
+          e->v = pg_splitpart (world, c, s, mu, sigma);
+          e->mu = mu;
+          e->sigma = sigma;
+          e->min = s->min;
+          e->max = s->max;
+          e->from = s->from;
+          e->to = s->to;
+          e->ok = TRUE;
+        }
+      sum += e->v;
+    }
+  /* migration: its rates, also through Theta (xNm) and the split times
+     (a route into a daughter population ends at the split) */
+  mig = c->nmig > 0;
+  for (p = c->numpop; p < c->numpop2 && !mig; p++)
+    mig = param0[p] != 0.0;
+  if (mig)
+    {
+      same = c->mok && c->mrate == mu_rate;
+      for (p = 0; p < c->numpop2 && same; p++)
+        same = c->mpar[p] == param0[p];
+      if (world->has_speciation)   /* the gates */
+        same = FALSE;
+      if (!same)
+        {
+          c->mig = pg_migration (world, c);
+          c->mrate = mu_rate;
+          for (p = 0; p < c->numpop2; p++)
+            c->mpar[p] = param0[p];
+          c->mok = TRUE;
+        }
+      sum += c->mig;
+    }
+  if (!(fabs (sum) < 1e100))   /* an impossible state */
+    return probg_treetimes_local (world, treetimes);
+  if (check < 0)
+    check = getenv ("MIGRATE_PGCHECK") != NULL;
+  if (check)
+    {
+      static double worst = 0.0;
+      static long n = 0;
+      const double old = probg_treetimes_local (world, treetimes), d = fabs (sum - old) / (1.0 + fabs (old));
+      n++;
+      if (d > worst || n % 1000000 == 0)
+        {
+          worst = MAX (worst, d);
+          fprintf (stderr, "PGCHECK %ld densities: largest relative difference %g (%.17g, before %.17g)\n", n, worst, sum, old);
+        }
+    }
+  return sum;
 }
 
 /* density over whole-tree intervals of the time list treetimes (the
@@ -803,11 +1156,14 @@ MYREAL probg_treetimes_local(world_fmt* world, timelist_fmt * treetimes)
 	  assert(!isnan(waitprobmig));
 	  if (world->has_speciation)
 	    {
-	      long sindex;
-	      for(sindex=npp; sindex<nppall; sindex++)
+	      /* the splits themselves, not a search of the table for each of the
+	         2 numpop^2 possible split parameters (29% of the time of a run
+	         with 11 populations, 2026-12-30) */
+	      long q;
+	      for(q=0; q<world->species_model_size; q++)
 		{
-		  s = get_which_species_model(sindex, world->species_model, world->species_model_size);
-		  if ((s == NULL) || (sindex != s->paramindex_mu))
+		  s = &world->species_model[q];
+		  if (s->paramindex_mu < npp || s->paramindex_mu >= nppall)
 		    {
 		      continue;
 		    }

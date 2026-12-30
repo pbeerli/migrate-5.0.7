@@ -100,6 +100,15 @@ typedef struct
   double end;
 } mlh_path;
 
+/* the density is a sum over populations and splits; with mlh_one >= 0 only
+   this population's terms are computed, else with a mask those of the
+   populations it marks (NULL: all) */
+static long mlh_one = -1;
+static const boolean *mlh_mask = NULL;
+#define MLH_IN(p) (mlh_one >= 0 ? (p) == mlh_one : (mlh_mask == NULL || mlh_mask[p]))
+#define MLH_FROM (mlh_one >= 0 ? mlh_one : 0)
+#define MLH_TO(np) (mlh_one >= 0 ? mlh_one + 1 : (np))
+
 static mlh_list mlh_R2;      /* R' */
 static mlh_list mlh_Gold;    /* predicted G above the origin */
 static mlh_list mlh_Gnew;    /* predicted G' above the origin */
@@ -387,9 +396,9 @@ static double mlh_div_logp(world_fmt *world, const mlh_list *L, double start)
       const mlh_event *e = &L->ev[i];
       const long *kb = L->k + i * numpop;
       for (pop = 0; pop < numpop; pop++)
-        if (kb[pop] > 0)
+        if (kb[pop] > 0 && MLH_IN (pop))
           logp += (double) kb[pop] * mlh_div_wait(world, pop, t0, e->age);
-      if (e->type == 'd')
+      if (e->type == 'd' && MLH_IN (e->below))
         logp += mlh_div_point(world, e->below, e->above, e->age);
       t0 = e->age;
     }
@@ -766,7 +775,12 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
       const long *kb = L->k + i * numpop;
       const long *ka = (i + 1 < L->n) ? L->k + (i + 1) * numpop : NULL;
       x = -1;
-      if (e->type == 'c' || e->type == 'm')
+      if ((e->type == 'c' || e->type == 'm') && !MLH_IN (e->below))
+        {
+          x = e->below;
+          a[x] = e->age;
+        }
+      else if (e->type == 'c' || e->type == 'm')
         {
           const long s = mlh_seg(world, e->age);
           double alpha, g, A, B, lle, lrate;
@@ -801,11 +815,11 @@ static double mlh_logp_perpop_sky(world_fmt *world, const mlh_list *L, double *a
           a[x] = e->age;
         }
     censor:
-      for (pop = 0; pop < numpop; pop++)
+      for (pop = MLH_FROM; pop < MLH_TO (numpop); pop++)
         {
           if (pop == x || (ka != NULL && ka[pop] == kb[pop]) || (ka == NULL && kb[pop] == 0))
             continue;
-          if (ka != NULL)   /* censored */
+          if (ka != NULL && MLH_IN (pop))   /* censored */
             {
               const double alpha = mlh_alpha(world, pop);
               if (alpha >= 1.0 && !gated && mlh_growth(world, pop) == 0.0)
@@ -835,7 +849,12 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
       const long *kb = L->k + i * numpop;
       const long *ka = (i + 1 < L->n) ? L->k + (i + 1) * numpop : NULL;
       x = -1;
-      if (e->type == 'c' || e->type == 'm')
+      if ((e->type == 'c' || e->type == 'm') && !MLH_IN (e->below))
+        {
+          x = e->below;
+          a[x] = e->age;
+        }
+      else if (e->type == 'c' || e->type == 'm')
         {
           double alpha, dt, lam, rate, g;
           x = e->below;
@@ -866,11 +885,11 @@ static double mlh_logp_perpop(world_fmt *world, const mlh_list *L, double *a)
             }
           a[x] = e->age;
         }
-      for (pop = 0; pop < numpop; pop++)
+      for (pop = MLH_FROM; pop < MLH_TO (numpop); pop++)
         {
           if (pop == x || (ka != NULL && ka[pop] == kb[pop]) || (ka == NULL && kb[pop] == 0))
             continue;
-          if (ka != NULL)   /* censored: k[pop] changed by another population's event */
+          if (ka != NULL && MLH_IN (pop))   /* censored: k[pop] changed by another population's event */
             {
               const double g = mlh_growth(world, pop);
               if (g != 0.0 && kb[pop] > 1)
@@ -1123,6 +1142,272 @@ static int mlh_env(int *v, const char *name)
   return *v;
 }
 
+/* The density in parts (as probg_parts() for the standard coalescent): the
+   Mittag-Leffler clocks of each population and the waits and crossings of
+   each split are kept with everything they were computed from, and only a
+   part whose tree or parameters differ is computed again (2026-12-30: a new
+   Theta or alpha touches one population of 11). MIGRATE_PGCHECK=1 compares
+   every value with the full density. */
+typedef struct
+{
+  long numpop, ns, nkey;
+  mlh_list L;             /* the events the parts belong to */
+  double start;
+  boolean tree;
+  double *key;            /* numpop x nkey: the parameters of each population's part */
+  double *v, *div;        /* the parts of the populations and splits */
+  boolean *ok, *dok;
+  double *dkey;           /* ns x 4: mean, spread, bounds */
+  double *buf, *a;
+} mlh_cache;
+
+void mlh_parts_free(world_fmt *world)
+{
+  mlh_cache *c = (mlh_cache *) world->mlhcache;
+  if (c == NULL)
+    return;
+  myfree(c->L.ev);
+  myfree(c->L.k);
+  myfree(c->key);
+  myfree(c->v);
+  myfree(c->div);
+  myfree(c->ok);
+  myfree(c->dok);
+  myfree(c->dkey);
+  myfree(c->buf);
+  myfree(c->a);
+  myfree(c);
+  world->mlhcache = NULL;
+}
+
+/* the next event of L at or after i that concerns pop: its lineage number
+   changes, or the end of the list with lineages in it; L->n: none */
+static long mlh_pop_next(const mlh_list *L, long i, long pop)
+{
+  for (; i < L->n; i++)
+    {
+      const long k = L->k[i * L->numpop + pop];
+      if (i + 1 < L->n ? L->k[(i + 1) * L->numpop + pop] != k : k != 0)
+        return i;
+      if (L->ev[i].below == pop && L->ev[i].type != 't')
+        return i;
+    }
+  return L->n;
+}
+
+/* the leading events that are the same in both lists for every population;
+   -1: the lists are the same */
+static long mlh_same_start(const mlh_list *A, const mlh_list *B)
+{
+  const size_t w = (size_t) A->numpop * sizeof(long);
+  long i;
+  for (i = 0; i < A->n && i < B->n; i++)
+    {
+      const mlh_event *a = &A->ev[i], *b = &B->ev[i];
+      if (a->age != b->age || a->type != b->type || a->below != b->below || a->above != b->above
+          || memcmp(A->k + i * A->numpop, B->k + i * B->numpop, w) != 0)
+        break;
+    }
+  return (i == A->n && i == B->n) ? -1 : i;
+}
+
+/* has pop the same history in both lists? Then its terms are the same.
+   start: from mlh_same_start(); the event before it is looked at again,
+   since a change of k is seen from the next event's numbers */
+static boolean mlh_pop_same(const mlh_list *A, const mlh_list *B, long pop, long start)
+{
+  long i, j;
+  if (start < 0)
+    return TRUE;
+  i = j = (start > 0) ? start - 1 : 0;
+  for (;; i++, j++)
+    {
+      i = mlh_pop_next(A, i, pop);
+      j = mlh_pop_next(B, j, pop);
+      if (i >= A->n || j >= B->n)
+        return i >= A->n && j >= B->n;
+      const mlh_event *a = &A->ev[i], *b = &B->ev[j];
+      const boolean ia = a->below == pop && a->type != 't', ib = b->below == pop && b->type != 't';
+      if (a->age != b->age || ia != ib || A->k[i * A->numpop + pop] != B->k[j * B->numpop + pop])
+        return FALSE;
+      if (ia && (a->type != b->type || (a->type != 'c' && a->above != b->above)))
+        return FALSE;
+    }
+}
+
+/* everything the clocks of pop depend on apart from the tree */
+static long mlh_popkey(world_fmt *world, long pop, boolean gated, double *key)
+{
+  const long nseg = world->timeelements > 2 ? world->timeelements - 1 : 0;
+  long i, sg, n = 0;
+  key[n++] = mlh_alpha(world, pop);
+  key[n++] = mlh_growth(world, pop);
+  key[n++] = world->options->mu_rates[world->locus];
+  key[n++] = world->options->inheritance_scalars[world->locus];
+  key[n++] = (double) world->locus;
+  key[n++] = world->param0[pop];
+  for (sg = 0; sg < nseg; sg++)
+    {
+      key[n++] = world->times[sg];
+      key[n++] = world->timek[sg * world->numpop2 + pop];
+    }
+  for (i = world->mstart[pop]; i < world->mend[pop]; i++)
+    {
+      key[n++] = world->param0[i];
+      if (gated)
+        key[n++] = mlh_route_gate(world, i);
+      for (sg = 0; sg < nseg; sg++)
+        key[n++] = world->timek[sg * world->numpop2 + i];
+    }
+  return n;
+}
+
+/* the waits and crossings of split i */
+static double mlh_div_split(world_fmt *world, const mlh_list *L, long i, double start)
+{
+  species_fmt *sp = &world->species_model[i];
+  const double mu = world->param0[sp->paramindex_mu], sigma = world->param0[sp->paramindex_sigma];
+  double v = 0.0, t0 = start;
+  long q;
+  for (q = 0; q < L->n; q++)
+    {
+      const mlh_event *e = &L->ev[q];
+      const long k = L->k[q * L->numpop + sp->to];
+      if (k > 0 && e->age > t0)
+        v += (double) k * (*log_prob_wait_speciate)(t0, e->age, mu, sigma, sp);
+      if (e->type == 'd' && e->below == sp->to && e->above == sp->from)
+        v += (*log_point_prob_speciate)(e->age, mu, sigma, sp);
+      t0 = e->age;
+    }
+  return v;
+}
+
+static double mlh_logp_full(world_fmt *world, const mlh_list *L, double start)
+{
+  double *a = (double *) mycalloc((size_t) world->numpop, sizeof(double));
+  double lp;
+  long p;
+  for (p = 0; p < world->numpop; p++)
+    a[p] = start;
+  lp = mlh_logp_perpop(world, L, a) + mlh_div_logp(world, L, start);
+  myfree(a);
+  return lp;
+}
+
+static int mlh_partcheck = -1;
+
+static double mlh_logp_parts(world_fmt *world, const mlh_list *L, double start)
+{
+  const long np = world->numpop, ns = world->has_speciation ? world->species_model_size : 0;
+  const boolean gated = mlh_gated(world);
+  mlh_cache *c = (mlh_cache *) world->mlhcache;
+  double sum = 0.0;
+  long i, p, q;
+  if (mlh_partcheck < 0)
+    mlh_partcheck = getenv("MIGRATE_PGCHECK") != NULL ? 1 : getenv("MIGRATE_MLH_NOPARTS") != NULL ? 2 : 0;
+  if (mlh_partcheck == 2 || L->n == 0)
+    return mlh_logp_full(world, L, start);
+  for (p = 0; p < ns; p++)
+    for (q = 0; q < p; q++)
+      if (world->species_model[p].from == world->species_model[q].from
+          && world->species_model[p].to == world->species_model[q].to)
+        return mlh_logp_full(world, L, start);
+  if (c != NULL && (c->numpop != np || c->ns != ns))
+    {
+      mlh_parts_free(world);
+      c = NULL;
+    }
+  if (c == NULL)
+    {
+      const size_t n = (size_t) np;
+      c = (mlh_cache *) mycalloc(1, sizeof(mlh_cache));
+      c->numpop = np;
+      c->ns = ns;
+      c->nkey = 6 + 2 * (world->timeelements + 1) + np * (2 + world->timeelements);
+      c->key = (double *) mycalloc(n * (size_t) c->nkey, sizeof(double));
+      c->buf = (double *) mycalloc((size_t) c->nkey, sizeof(double));
+      c->a = (double *) mycalloc(n, sizeof(double));
+      c->v = (double *) mycalloc(n, sizeof(double));
+      c->ok = (boolean *) mycalloc(n, sizeof(boolean));
+      c->div = (double *) mycalloc((size_t) ns + 1, sizeof(double));
+      c->dok = (boolean *) mycalloc((size_t) ns + 1, sizeof(boolean));
+      c->dkey = (double *) mycalloc((size_t) (4 * ns) + 1, sizeof(double));
+      world->mlhcache = c;
+    }
+  /* the tree: only the populations whose history changed */
+  const long from = c->tree ? mlh_same_start(&c->L, L) : 0;
+  for (p = 0; p < np; p++)
+    if (!c->tree || c->start != start || !mlh_pop_same(&c->L, L, p, from))
+      {
+        c->ok[p] = FALSE;
+        for (i = 0; i < ns; i++)
+          if (world->species_model[i].to == p)
+            c->dok[i] = FALSE;
+      }
+  if (from >= 0)
+    {
+      mlh_reserve(&c->L, L->n, np);
+      c->L.n = L->n;
+      c->L.rootpop = L->rootpop;
+      memcpy(c->L.ev, L->ev, (size_t) L->n * sizeof(mlh_event));
+      memcpy(c->L.k, L->k, (size_t) (L->n * np) * sizeof(long));
+    }
+  c->start = start;
+  c->tree = TRUE;
+  for (p = 0; p < np; p++)
+    {
+      const long n = mlh_popkey(world, p, gated, c->buf);
+      double *key = c->key + p * c->nkey;
+      if (!c->ok[p] || memcmp(key, c->buf, (size_t) n * sizeof(double)) != 0)
+        {
+          for (q = 0; q < np; q++)
+            c->a[q] = start;
+          mlh_one = p;
+          c->v[p] = mlh_logp_perpop(world, L, c->a);
+          mlh_one = -1;
+          memcpy(key, c->buf, (size_t) n * sizeof(double));
+          c->ok[p] = TRUE;
+        }
+      sum += c->v[p];
+    }
+  for (i = 0; i < ns; i++)
+    {
+      const species_fmt *sp = &world->species_model[i];
+      const double k[4] = { world->param0[sp->paramindex_mu], world->param0[sp->paramindex_sigma], sp->min, sp->max };
+      if (!c->dok[i] || memcmp(c->dkey + 4 * i, k, sizeof(k)) != 0)
+        {
+          c->div[i] = mlh_div_split(world, L, i, start);
+          memcpy(c->dkey + 4 * i, k, sizeof(k));
+          c->dok[i] = TRUE;
+        }
+      sum += c->div[i];
+    }
+  for (q = 0; q < L->n && ns > 0; q++)   /* a crossing without a split */
+    if (L->ev[q].type == 'd')
+      {
+        for (i = 0; i < ns; i++)
+          if (world->species_model[i].to == L->ev[q].below && world->species_model[i].from == L->ev[q].above)
+            break;
+        if (i == ns)
+          return mlh_logp_full(world, L, start);
+      }
+  if (!(fabs(sum) < 1e30))   /* an impossible state: terms of -HUGE (3.4e38), one per interval */
+    return mlh_logp_full(world, L, start);
+  if (mlh_partcheck == 1)
+    {
+      static double worst = 0.0;
+      static long n = 0;
+      const double full = mlh_logp_full(world, L, start), d = fabs(sum - full) / (1.0 + fabs(full));
+      n++;
+      if (d > worst || n % 100000 == 0)
+        {
+          worst = MAX(worst, d);
+          fprintf(stderr, "PGCHECK ML %ld densities: largest relative difference %g (%.17g, full %.17g)\n", n, worst, sum, full);
+        }
+    }
+  return sum;
+}
+
 double mlh_probg_treetimes(world_fmt *world)
 {
   static int env_gatecheck = -1, env_restartcheck = -1, env_a1check = -1, env_infcheck = -1;
@@ -1219,7 +1504,7 @@ double mlh_probg_treetimes(world_fmt *world)
         myfree(b);
       }
     {
-      const double lp = mlh_logp_perpop(world, &L, a) + mlh_div_logp(world, &L, a0);
+      const double lp = mlh_logp_parts(world, &L, a0);
       if (mlh_env(&env_a1check, "MIGRATE_MLH_A1CHECK") && world->timeelements <= 2)
         {   /* every alpha 1: the density must equal probg_treetimes_local(),
                which has no skyline segments (with segments use
@@ -1698,17 +1983,51 @@ double mlh_log_correction(world_fmt *world, proposal_fmt *proposal,
   /* spells open at s started below s and are the same in G and G' (the
      tip of an assignment move lies at time 0, where all spells start) */
   {
-    static double *a = NULL;
+    static double *a = NULL, *b = NULL;
+    static boolean *in = NULL;
     static long aalloc = 0;
+    long pop;
     if (aalloc < numpop)
       {
         a = (double *) myrealloc(a, (size_t) numpop * sizeof(double));
+        b = (double *) myrealloc(b, (size_t) numpop * sizeof(double));
+        in = (boolean *) myrealloc(in, (size_t) numpop * sizeof(boolean));
         aalloc = numpop;
       }
+    if (mlh_partcheck < 0)
+      mlh_partcheck = getenv("MIGRATE_PGCHECK") != NULL ? 1 : getenv("MIGRATE_MLH_NOPARTS") != NULL ? 2 : 0;
     mlh_spellstarts(R, s, numpop, Pold.startpop, a);
+    mlh_spellstarts(R, s, numpop, Pnew.startpop, b);
+    double fo = 0.0, fn = 0.0;
+    if (mlh_partcheck == 1)
+      {
+        double *t = (double *) mycalloc((size_t) numpop, sizeof(double));
+        memcpy(t, a, (size_t) numpop * sizeof(double));
+        fo = mlh_logp_perpop(world, &mlh_Gold, t) + mlh_div_logp(world, &mlh_Gold, s);
+        memcpy(t, b, (size_t) numpop * sizeof(double));
+        fn = mlh_logp_perpop(world, &mlh_Gnew, t) + mlh_div_logp(world, &mlh_Gnew, s);
+        myfree(t);
+      }
+    /* a population with the same history in G and G' cancels */
+    const long from = mlh_same_start(&mlh_Gold, &mlh_Gnew);
+    for (pop = 0; pop < numpop; pop++)
+      in[pop] = mlh_partcheck == 2 || a[pop] != b[pop] || !mlh_pop_same(&mlh_Gold, &mlh_Gnew, pop, from);
+    mlh_mask = in;
     logp_old = mlh_logp_perpop(world, &mlh_Gold, a) + mlh_div_logp(world, &mlh_Gold, s);
-    mlh_spellstarts(R, s, numpop, Pnew.startpop, a);
-    logp_new = mlh_logp_perpop(world, &mlh_Gnew, a) + mlh_div_logp(world, &mlh_Gnew, s);
+    logp_new = mlh_logp_perpop(world, &mlh_Gnew, b) + mlh_div_logp(world, &mlh_Gnew, s);
+    mlh_mask = NULL;
+    if (mlh_partcheck == 1 && fabs(fo) < 1e30 && fabs(fn) < 1e30)
+      {
+        static double worst = 0.0;
+        static long n = 0;
+        const double d = fabs((fn - fo) - (logp_new - logp_old)) / (1.0 + fabs(fo));
+        n++;
+        if (d > worst || n % 100000 == 0)
+          {
+            worst = MAX(worst, d);
+            fprintf(stderr, "PGCHECK ML %ld tree moves: largest relative difference %g\n", n, worst);
+          }
+      }
   }
   logq_new = mlh_path_logq(world, &B, &Pnew, proposal->migr_table2,
                            proposal->migr_table_counter2, h_f);

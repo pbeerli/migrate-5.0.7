@@ -1853,6 +1853,8 @@ typedef struct _world
   long window_tune_trials;  //window attempts in the current burn-in tuning batch
   long species_model_size;
   long species_model_dist;
+  void *pgcache;          // parts of the genealogy density, probg_parts() in bayes.c
+  void *mlhcache;         // the same for Mittag-Leffler, mlh_logp_parts() in mlf_hastings.c
   divtime_fmt *divtime;
   long divtime_alloc;
   long divtime_num;

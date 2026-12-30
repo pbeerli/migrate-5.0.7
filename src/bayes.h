@@ -60,6 +60,7 @@ extern long prior_group_of(world_fmt *world, long which);
 extern long scaler_update(world_fmt *world);
 /* windowed_joint_update() is declared in windowupdate.h, not here. */
 extern MYREAL probg_treetimes(world_fmt *world);
+extern void probg_parts_free (world_fmt *world);
 extern void recalc_timelist (world_fmt * world, MYREAL new_ratio, MYREAL old_ratio);
 extern void bayes_smooth(double *x, long xelem, long el, boolean lastfirst, boolean boundary);
 extern void bayes_set_param(MYREAL *param, MYREAL newparam, long which, char *custm2, long numpop);

@@ -754,7 +754,7 @@ conv_note (long i)
     "The replicates of a locus, each from its own random tree, are compared on",
     "the parameters and on the trees. A locus passes with R-hat below 1.1 for",
     "every quantity and, for the slowest one, at least 100 independent samples",
-    "and a burn-in of 10 autocorrelation times (tau). If a locus fails, make the",
+    "and a burn-in of 3 autocorrelation times (tau). If a locus fails, make the",
     "chains longer: more chains of the same length do not cure a short burn-in.",
     "The limits are guidelines. One chain cannot show that it is stuck.",
     NULL
