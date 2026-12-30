@@ -2170,11 +2170,5 @@ extern void (*setup_param0) (world_fmt *, nr_fmt *, long, long, long, long,
 #include "sort.h"
 //#include "migrate_mpi.h"
 
-#ifdef WINDOWS
-typedef struct mycomplex {
-  double r;
-  double i;
-} mycomplex;
-#endif
 
 #endif

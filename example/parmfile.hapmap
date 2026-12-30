@@ -204,7 +204,7 @@ progress=YES
 #       logfilename  path to logfile
 #   [this is usually a bad choice! Because in batch jobs]
 #    the system logs the screen, on macs you can copy the screen,
-#    only on windows you may need this; this slows down the run a little
+#    you rarely need this; it slows down the run a little
 logfile=NO
 #
 #-------------------------------------------------------------------------------

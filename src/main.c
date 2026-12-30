@@ -40,9 +40,7 @@
 * 
 */
 /* $Id: main.c 2169 2013-08-24 19:02:04Z beerli $*/
-#ifndef WINDOWS
 #include <sys/resource.h>
-#endif
 #include "migration.h"
 //#include "aic.h"
 #include "assignment.h"
@@ -103,9 +101,6 @@ dispatch_semaphore_t semaphore;
 #include <unistd.h>
 #endif
 
-#ifdef WIN32
-#include "pretty-win32.h"
-#endif
 
 
 /* Definitions for MCMCMC -- heated chains
@@ -146,18 +141,9 @@ int use_beagle_manualscale;
 boolean my_file_open_error;
 #endif
 #ifdef  USE_MYREAL_FLOAT
-#ifdef WINDOWS
-#define mpisizeof MPI_FLOAT;
-#else
 const MPI_Datatype mpisizeof = MPI_FLOAT;
-#endif
-#else
-#ifdef WINDOWS
-//#define mpisizeof MPI_DOUBLE;
- MPI_Datatype mpisizeof;
 #else
 const  MPI_Datatype mpisizeof = MPI_DOUBLE;
-#endif
 #endif
 #endif
 
@@ -388,9 +374,6 @@ main (int argc, char **argv)
   world_fmt **universe;
 #ifdef MPI
   int       server;
-#ifdef WINDOWS
- mpisizeof = MPI_DOUBLE;
-#endif
 #endif
   startseconds = time(0); /* runtime also without the title banner (menu=NO, progress=NO) */
 
@@ -413,15 +396,10 @@ main (int argc, char **argv)
   //---------------------------------------------------------------------------------------------
   // windows specific code for pretty printing
 #ifndef MPI
-#ifdef WINDOWS
-  set_haru_handler();
-  printf("no exceptionhandler for the PDF library set\n");
-#endif
 #endif
 
     //---------------------------------------------------------------------------------------------
     // set stacksize
-#ifndef WINDOWS
     const rlim_t kStackSize = MIN_STACKSIZE_63MB; //64MB fails
     struct rlimit rl;
     int result;
@@ -441,7 +419,6 @@ main (int argc, char **argv)
               }
           }
       }
-#endif
 
     //---------------------------------------------------------------------------------------------
     // MPI initialisation
@@ -812,16 +789,9 @@ long  calculate_newpop_numpop(option_fmt *options, data_fmt *data)
   long newnumpop=0;
   long numpop = data->numpop;
   //  char *strsep(char **, const char *);
-#ifdef WIN32
-  // (old?) windows compilers have difficult to assign memory 
-  // based on variables
-  long temp[5000];//this is __way__ more than migrate ever will be 
-                  // able to handle    
-#else
   long temp[5000];
   // clang with -Weverything dislikes the variable length initialization:
   // long temp[data->numpop < options->newpops_numalloc ? options->newpops_numalloc : data->numpop];
-#endif
   //use order of populations {1,2,3,4,5,....} , do not start with zero!!
   //reset to options->newpops={1,1,2,1,2,3,4,...}
   if (options->newpops_numalloc != numpop)

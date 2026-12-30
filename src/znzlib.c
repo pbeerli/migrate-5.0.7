@@ -317,7 +317,6 @@ int znzgetc(znzFile file)
   return fgetc(file->nzfptr);
 }
 
-#if !defined (WIN32)
 int znzprintf(znzFile stream, const char *format, ...)
 {
   int retval=0;
@@ -346,6 +345,5 @@ int znzprintf(znzFile stream, const char *format, ...)
   return retval;
 }
 
-#endif
 
 #endif

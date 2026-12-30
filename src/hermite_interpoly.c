@@ -162,12 +162,7 @@ double interpoly(double x, double alpha, double beta, double z[NCOLS], double ta
     }
   if (x>z[ncols-1])
     {
-#ifdef WINDOWS
-      MYCOMPLEX xx = {x, 0.0};
-      MYCOMPLEX b = ML(xx, alpha, beta, Q, X0);
-#else
       MYCOMPLEX b = ML(x, alpha, beta, Q, X0);
-#endif
       if (creal(b) <= DBL_MIN)
 	return -(double) HUGE;
       else
@@ -264,15 +259,7 @@ MYCOMPLEX MLinterpol(MYCOMPLEX z, double alpha, double beta, double Q, double X0
 	/ (log(1.0 - alpha_lookup[hi]) - log(1.0 - alpha_lookup[lo]));
       b = (1.0 - w) * mlrow(z, lo, aa, Q, X0) + w * mlrow(z, hi, aa, Q, X0);
     }
-#ifdef WINDOWS
-#ifdef NMAKE
-  return {b, 0.0};
-#else
-  return (_Dcomplex) {b, 0.0};
-#endif
-#else
   return (MYCOMPLEX) b;
-#endif
 }
 
 

@@ -51,16 +51,7 @@
 // translated from Fortran to C Peter Beerli March 2017
 #include <complex.h>    // Standard Library of Complex Numbers
 //#undef I
-#ifdef WINDOWS
-#include "mycomplex.h"
-#ifdef NMAKE
-#define J {0.0, 1.0}
-#else
-#define J ((_Dcomplex) {0.0, 1.0})
-#endif
-#else
 #define J ((complex double) I)
-#endif
 #ifndef Pi
 #define Pi 3.14159265358979323846264338328
 #endif
@@ -108,41 +99,18 @@ double complex my_cdiv(double complex a, double complex b) {
 MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0) 
 {
   long K0;
-#ifdef WINDOWS
-  MYCOMPLEX b = {0.0, 0.0};
-  MYCOMPLEX aa = {alpha, 0.0};
-  MYCOMPLEX bb = {beta, 0.0};
-  MYCOMPLEX one = {1.0,0.0};
-  MYCOMPLEX kargs[3] = {aa, bb, z};
-  MYCOMPLEX pargs[4] = {aa, bb, one, z};
-#else
   MYCOMPLEX b = 0.0;
   MYCOMPLEX kargs[3] = {alpha, beta, z};
   MYCOMPLEX pargs[4] = {alpha, beta, 1.0, z};
-#endif
   if (1.0 < alpha) //alpha > 1;  beta in Real;  z in Complex; 
     {
       K0 = (long) (floor(alpha) + 1.0);
       int i;
-#ifdef WINDOWS
-#ifdef NMAKE
-      MYCOMPLEX invK0 = {1.0/K0, 0.0};
-#else
-      MYCOMPLEX invK0 = (_Dcomplex) {1.0/K0, 0.0};
-#endif
-      for (i=0; i<K0; ++i)
-	{
-	  MYCOMPLEX k0temp = _Cmulcr(J, 2.0*Pi*i/K0);
-	  MYCOMPLEX ctemp = _Cmulcc(cpow(z,invK0),cexp(k0temp));
-	  b = myadd(b,ctemp);
-	}
-#else
       double invK0 = 1.0/(double)K0;
       for (i=0; i<K0; ++i)
 	{
 	  b += cpow(z,invK0) * cexp(2.0*Pi*J*i*invK0);
 	}
-#endif
       //printf("1 z= %.5f alpha > 1.0 \n", creal(z));
       return b;
     }
@@ -151,111 +119,48 @@ MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0)
       b = cexp(z);
       return b;
     }
-#ifdef WINDOWS
-  else if (creal(z) == 0.0)
-#else
   else if (z==0.0) // z==0
-#endif
     {
       //Print (Z)==0 < 1.0 \n", creal(z));
-#ifdef WINDOWS
-#ifdef NMAKE
-      MYCOMPLEX b2 = { 1.0/tgamma(beta) , 0.0};
-#else
-      MYCOMPLEX b2 = (_Dcomplex) { 1.0/tgamma(beta) , 0.0};
-#endif
-      return b2;
-#else
       b = 1.0 /tgamma(beta);
       return b;
-#endif
     }
   else if (cabs(z)<1.0) // |z| < 1.0 z:{-1,1}
     {
       //K0 = (long) max(creal((ceil ((1.0-beta)/alpha))),ceil(creal(clog(Q*(1.0-cabs(z)))/clog(cabs(z)))));
-#ifdef WINDOWS
-      double tempa = ceil ((1.0-beta)/alpha);
-      double invdenom = 1.0/log(cabs(z));
-      MYCOMPLEX tmpc = {Q*(1.0 - cabs(z)),0.0};
-      MYCOMPLEX num = clog(tmpc);
-      MYCOMPLEX tempd = _Cmulcr(num, invdenom);
-      double tempb = ceil(creal(tempd));
-      K0 = (long) max(tempa,tempb);
-      MYCOMPLEX b = {0.0, 0.0};
-#else
       MYCOMPLEX clognum = clog(Q*(1.0-cabs(z)));
       MYCOMPLEX clogdenom = clog(cabs(z));
       MYCOMPLEX clogval = my_cdiv(clognum,clogdenom);
       K0 = (long) max((ceil ((1.0-beta)/alpha)),ceil(creal(clogval)));
       b = 0.0;
-#endif
       K0 = (long) min(200,K0);
       int i;
       for (i=0;i<K0+1;i++)
 	{
-#ifdef WINDOWS
-	  double x = 1.0 / tgamma(beta+alpha*i);
-	  MYCOMPLEX ic = {(double) i, 0.0};
-	  MYCOMPLEX temp0 = cpow(z,ic);
-	  MYCOMPLEX temp = _Cmulcr(temp0, x);
-	  b = myadd(b, temp);
-#else
 	  b += (cpow(z,i))/ tgamma(beta+alpha*i);
-#endif
 	}
       return b;
     }
   else if (cabs(z)>floor(10.0+5.0*alpha))
     {
-#ifdef WINDOWS
-       MYCOMPLEX tempQ = {Q,0.0};
-       MYCOMPLEX temp1 = {cabs(z),0.0};
-       MYCOMPLEX ltempQ = clog(tempQ);
-       MYCOMPLEX ltemp1 = clog(temp1);
-       MYCOMPLEX div =  mydiv(ltempQ,ltemp1);
-       K0= (long) (floor(-creal(div)));
-       MYCOMPLEX c = {0.0, 0.0};
-#else
        MYCOMPLEX cz = clog(cabs(z));
        MYCOMPLEX cz1 = -clog(Q);
        MYCOMPLEX cz1cz = my_cdiv(cz1,cz);
        K0= (long) (floor(creal(cz1cz)));
        double complex c = 0.0;
-#endif
       K0 = min(200,K0);
       int i;
       for(i=1; i<K0+1; i++)
 	{
-#ifdef WINDOWS
-	  double x = 1.0 / tgamma(beta-alpha*i);
-	  MYCOMPLEX negi = {(double) -i, 0.0};
-	  MYCOMPLEX temp0 = cpow(z,negi);
-	  c = myadd(c, _Cmulcr(temp0,x));
-#else
 	  c += cpow(z,(-i)) / tgamma(beta-alpha*i);
-#endif
 	}
       if(fabs(carg(z)) < (alpha*Pi/4.0 + 0.5 * min(Pi, alpha*Pi)))
 	{
-#ifdef WINDOWS
-	  MYCOMPLEX tempd= {(1.0/alpha), 0.0};
-	  MYCOMPLEX tempe = {(1-beta)/alpha,0.0};
-	  MYCOMPLEX temp0 = cpow(z,tempe);
-	  MYCOMPLEX temp1 =  cexp(cpow(z,tempd));
-	  MYCOMPLEX temp2 = _Cmulcc(temp0,temp1);
-	  b = _Cmulcc(temp2,tempd);
-	  b = mysub(b,c);
-#else
 	  b=(1.0/alpha)*cpow(z,((1-beta)/alpha))*cexp(cpow(z,(1.0/alpha))) - c;
-#endif
 	}
       else 
 	{
-#ifdef WINDOWS
-	  b = neg(c);
-#else
 	  b = -c;
-#endif
 	}
       return b;
     }
@@ -264,27 +169,6 @@ MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0)
       // compute X0 (done outside)
       if(fabs(carg(z)) > alpha * Pi)
 	{
-#ifdef WINDOWS
-	  if (beta <= 1.0)
-	    {
-	      double romres = romberg(&KK, kargs, 3, 0.0, X0, 100, Q);
-#ifdef NMAKE
-	      b = {romres, 0.0};
-#else
-	  b = (_Dcomplex) {romres, 0.0};
-#endif
-	    }
-	  else
-	    {
-	      double romres = romberg(&KK, kargs, 3, 1.0, X0, 100, Q);
-	      romres += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
-#ifdef NMAKE
-	      b =  {romres, 0.0};
-#else
-	      b =  (_Dcomplex) {romres, 0.0};
-#endif
-	    }
-#else
 	  if (beta <= 1.0)
 	    {
 	      b = romberg(&KK, kargs, 3, 0.0, X0, 100, Q);
@@ -294,61 +178,21 @@ MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0)
 	      b = romberg(&KK, kargs, 3, 1.0, X0, 100, Q);
 	      b += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
 	    }
-#endif
 	  return b;
 	}
       else if(fabs(carg(z)) < alpha * Pi)
 	{
 	  if (beta <= 1)
 	    {
-#ifdef WINDOWS
-	      double romres = romberg(&KK, kargs, 3, 0.0, X0, 100, Q);
-#ifdef NMAKE
-	      b = {romres, 0.0};	    
-	      MYCOMPLEX tempd= {(1.0/alpha), 0.0};
-	      MYCOMPLEX tempe = {(1-beta)/alpha,0.0};
-#else
-	      b = (_Dcomplex) {romres, 0.0};	    
-	      MYCOMPLEX tempd= (_Dcomplex) {(1.0/alpha), 0.0};
-	      MYCOMPLEX tempe = (_Dcomplex) {(1-beta)/alpha,0.0};
-#endif
-	      MYCOMPLEX temp0 = cpow(z,tempe);
-	      MYCOMPLEX temp1 =  cexp(cpow(z,tempd));
-	      MYCOMPLEX temp2 = _Cmulcc(temp0,temp1);
-	      b = myadd(b,_Cmulcc(temp2,tempd));
-#else
 	      b = romberg(&KK, kargs, 3, 0.0, X0, 100, Q);
 	      b += (1.0/alpha)*cpow(z,((1.0-beta)/alpha)) * cexp(cpow(z,(1.0/alpha)));
-#endif
 	    }
 	  else
 	    {
-#ifdef WINDOWS
-	      double tempabs = cabs(z)/2.0;
-#ifdef NMAKE
-	      pargs[2]= {tempabs,0.0};
-#else
-	      pargs[2]= (_Dcomplex) {tempabs,0.0};
-#endif
-	      double romres = romberg(&KK, kargs, 3, creal(pargs[2]) , X0, 100, Q);
-	      romres += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
-#ifdef NMAKE
-	      b = {romres, 0.0};
-#else
-	      b = (_Dcomplex) {romres, 0.0};
-#endif
-	      MYCOMPLEX tempd= {(1.0/alpha), 0.0};
-	      MYCOMPLEX tempe = {(1.0-beta)/alpha,0.0};
-	      MYCOMPLEX temp0 = cpow(z,tempe);
-	      MYCOMPLEX temp1 =  cexp(cpow(z,tempd));
-	      MYCOMPLEX temp2 = _Cmulcc(temp0,temp1);
-	      b = myadd(b,_Cmulcc(temp2,tempd));
-#else
 	      pargs[2]= cabs(z)/2.0;
 	      b = romberg(&KK, kargs, 3, creal(pargs[2]) , X0, 100, Q);
 	      b += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
 	      b += (1.0/alpha)*cpow(z,((1.0-beta)/alpha)) * cexp(cpow(z,(1.0/alpha)));
-#endif
 	    }
 	  return b;
 	}
@@ -356,25 +200,9 @@ MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0)
 	{
 	  //double lowbound = creal((cabs(z) + 1.0)/ 2.0);
 	  double lowbound = (cabs(z) + 1.0)/ 2.0;
-#ifdef WINDOWS
-#ifdef NMAKE
-	  pargs[2]= {lowbound, 0.0};
-#else
-	  pargs[2]= (_Dcomplex) {lowbound, 0.0};
-#endif
-	  double romres = romberg(&KK, kargs, 3, creal(pargs[2]) , X0, 100, Q);
-	  romres += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
-#ifdef NMAKE
-	  b = {romres, 0.0};
-#else
-	  b = (_Dcomplex) {romres, 0.0};
-#endif
-		  
-#else
 	  pargs[2]= lowbound;
 	  b = romberg(&KK, kargs, 3, creal(pargs[2]) , X0, 100, Q);
 	  b += romberg(&PP, pargs, 3, -alpha*Pi, alpha*Pi, 100, Q);
-#endif
 	}
       return b;
     }
@@ -382,51 +210,11 @@ MYCOMPLEX  ML(MYCOMPLEX z, double alpha, double beta, double Q, double X0)
 
 MYCOMPLEX  K(double alpha, double beta, double x, MYCOMPLEX z) 
 {
-#ifdef WINDOWS
-  if(x==0.0)
-#ifdef NMAKE
-    return {0.0, 0.0};
-#else
-  return (_Dcomplex) {0.0, 0.0};
-#endif
-#else
   if(x==0.0)
     return (double complex) 0.0;
-#endif
   double a = (1.0-beta)/alpha;
   double b = alpha * Pi;
   double a0 = 1/b;
-#ifdef WINDOWS
-#ifdef NMAKE
-  MYCOMPLEX xx = {x,0.0};
-  MYCOMPLEX aa = {a,0.0};
-#else
-  MYCOMPLEX xx = (_Dcomplex) {x,0.0};
-  MYCOMPLEX aa = (_Dcomplex) {a,0.0};
-#endif  
-  MYCOMPLEX temp0 = cpow(xx,aa);
-  MYCOMPLEX inva = {1.0/alpha,0.0};
-  MYCOMPLEX temp1 = cexp(neg(cpow(xx,inva)));
-  MYCOMPLEX a1 = {Pi*(1.0-beta),0.0};
-  MYCOMPLEX a2 = {Pi*(1.0-beta+alpha),0.0};
-  MYCOMPLEX a3 = {b,0};
-  MYCOMPLEX a4 = _Cmulcr(csin(a1),x);
-  MYCOMPLEX a5 = _Cmulcc(csin(a2),z);
-  MYCOMPLEX K0 = mysub(a4,a5);
-  MYCOMPLEX a7 = _Cmulcr(z, 2.0*x);
-  MYCOMPLEX a6 = _Cmulcc(ccos(a3),a7);
-  MYCOMPLEX K1 = _Cmulcr(temp0,a0);
-  K1 = _Cmulcc(K1,temp1);
-#ifdef NMAKE
-  MYCOMPLEX xc = {x*x,0.0};
-#else
-    MYCOMPLEX xc = (_Dcomplex) {x*x,0.0};
-#endif
-  MYCOMPLEX denom = myadd(xc,a6);
-  denom = myadd(denom, _Cmulcc(z,z));
-  K1 = _Cmulcc(K1,K0);
-  K1 = mydiv(K1,denom);  // if this does not fail than lots of things can be simplified
-#else
   //  ((x*csin(Pi*(1.0-beta))-z*csin(Pi*(1.0-beta+alpha)))/(x*x-2.0*x*z*ccos(alpha*Pi)+z*z))
   MYCOMPLEX aaa = ((x*csin(Pi*(1.0-beta))-z*csin(Pi*a)));
   MYCOMPLEX bbb = (x*x-2.0*x*z*ccos(b)+z*z);
@@ -434,32 +222,16 @@ MYCOMPLEX  K(double alpha, double beta, double x, MYCOMPLEX z)
   MYCOMPLEX K1=a0*cpow(x,a)*
     cexp(-cpow(x,(1.0/alpha)))*ccc;
   //    ((x*csin(Pi*(1.0-beta))-z*csin(Pi*a))/(x*x-2.0*x*z*ccos(b)+z*z));
-#endif
     return K1;
 }
 
 MYCOMPLEX P(double alpha, double beta, double eps, double phi, MYCOMPLEX z) // returns , MYCOMPLEX P1
 {
-#ifdef WINDOWS
-  double phistar = phi * (1.0+ (1.0-beta)/alpha);
-  MYCOMPLEX omega = {phistar + pow(eps,(1.0/alpha)) * sin(phi/alpha), 0.0};    
-  double P1star = (1.0/(2.0*alpha*Pi)) * pow(eps,(1.0+(1.0-beta)/alpha));
-  MYCOMPLEX temp1 = {pow(eps,(1.0/alpha)), 0.0};
-  MYCOMPLEX P1 = _Cmulcr(cexp(temp1),P1star);
-  double costemp = cos(phi/alpha);
-  P1 = _Cmulcr(P1,costemp);
-  MYCOMPLEX temp2 = myadd(ccos(omega),_Cmulcc(J,csin(omega)));
-  P1 = _Cmulcc(P1, temp2);
-  MYCOMPLEX temp3 = _Cmulcr(cexp(_Cmulcr(J,phi)),eps);
-  MYCOMPLEX temp4 = mysub(temp3,z);
-  P1 = mydiv(P1,temp4);
-#else
   MYCOMPLEX omega = phi * (1.0+ (1.0-beta)/alpha) + cpow(eps,(1.0/alpha)) * csin(phi/alpha);
   MYCOMPLEX aaa = (ccos(omega)+J*csin(omega));
   MYCOMPLEX bbb = (eps*cexp(J*phi)-z);
   MYCOMPLEX ccc = my_cdiv(aaa,bbb);
   MYCOMPLEX P1 = (1.0/(2.0*alpha*Pi)) * cpow(eps,(1.0+(1.0-beta)/alpha)) * cexp(cpow(eps,(1.0/alpha)) * ccos(phi/alpha)) * ccc;
-#endif
   return P1;
 }
 
@@ -547,11 +319,7 @@ double interval_mittag_leffler(double r, double alpha, double lambda, double tmi
   double logr = log(r);
   while(maxu-minu>SMALLEPSILON && maxcount-- > 0)
     {
-#ifdef WINDOWS
-      MYCOMPLEX  arguments = { (-(pow(u,alpha)) * lambda), 0.0};
-#else
       MYCOMPLEX arguments = (MYCOMPLEX) (-(pow(u,alpha)) * lambda);
-#endif
       prob = creal(mittag_leffler(alpha,beta, arguments));
       //printf("@ %f %f %f prob=%f r=%f \n",minu,u,maxu, prob, r);
       if (logr>prob)
@@ -586,11 +354,7 @@ double interval_mittag_leffler_func(double r, double alpha, double t0, double mu
     {
       double t1 = t0 + u;
       lambda = (*log_prob_wait_speciate)(t0,t1,mu,sigma,s);
-#ifdef WINDOWS
-      MYCOMPLEX  arguments = { (-(pow(u,alpha)) * lambda), 0.0};
-#else
       MYCOMPLEX arguments = (MYCOMPLEX) (-(pow(u,alpha)) * lambda);
-#endif
       prob = creal(mittag_leffler(alpha,beta, arguments));
       //printf("@ %f %f %f prob=%f r=%f \n",minu,u,maxu, prob, r);
       if (logr>prob)

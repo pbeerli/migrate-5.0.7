@@ -215,11 +215,7 @@ extern long unique_id_global;
 /*commandshell utility*/
 void clearscreen(void)
 {
-#ifdef WINDOWS
-  system("cls");
-#else
   system("clear");
-#endif
 }
 
 #ifndef HAVE_STRDUP
@@ -1397,17 +1393,7 @@ get_time (char *nowstr, char ts[])
     if (time (&nowbin) != (time_t) - 1)
     {
         nowstruct = localtime (&nowbin);
-#ifdef WIN32
-	if (!strcmp(ts,"%s"))
-	  {
-	    //windows 7 does not have the "%s" format for strftime()
-	    mysnprintf(nowstr,LINESIZE,"%i",nowbin);
-	  }
-	else
-	  strftime (nowstr, LINESIZE, ts, nowstruct);
-#else
 	strftime (nowstr, LINESIZE, ts, nowstruct);
-#endif
     }
 #endif
 }

@@ -68,9 +68,7 @@ $Id: migrate_mpi.c 2170 2013-09-19 12:08:27Z beerli $
    migrate-codex-7 2026-09-11. */
 extern void init_sequences2 (world_fmt * world, mutationmodel_fmt * s);
 
-#ifndef WINDOWS
 #include <unistd.h>
-#endif
 #include <assert.h>
 
 /*should go into profile.h*/

@@ -4381,7 +4381,7 @@ long save_options_buffer (char **buffer, long *allocbufsize, option_fmt * option
     print_parm_comment(&bufsize, buffer, allocbufsize, "      logfilename  path to logfile");
     print_parm_comment(&bufsize, buffer, allocbufsize, "  [this is usually a bad choice! Because in batch jobs]");
     print_parm_comment(&bufsize, buffer, allocbufsize, "   the system logs the screen, on macs you can copy the screen,");
-    print_parm_comment(&bufsize, buffer, allocbufsize, "   only on windows you may need this; this slows down the run a little");
+    print_parm_comment(&bufsize, buffer, allocbufsize, "   you rarely need this; it slows down the run a little");
     if(options->writelog)
       print_parm_mutable(&bufsize, buffer, allocbufsize, "logfile=YES:%s",  options->logfilename);
     else

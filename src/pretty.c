@@ -9891,13 +9891,8 @@ void print_beagle_resources_pretty(BeagleInstanceDetails instDetails)
 void findminmax(double *vals, const long n, double *min, double *max)
 {
     long i;
-#ifdef WINDOWS
-    *min = 1000000;
-    *max = -1000000;
-#else
     *min = (double) HUGE;
     *max = (double) -HUGE;
-#endif
     for(i=0; i < n; i++)
     {
         double v = (double) vals[i];

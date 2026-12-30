@@ -53,9 +53,7 @@ Data manipulation routines
 
 #include <string.h>
 #include <wchar.h>
-#ifndef WIN32
 #include <locale.h>
-#endif
 #include "migration.h"
 #include "sighandler.h"
 #include "tools.h"

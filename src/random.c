@@ -48,11 +48,7 @@ $Id: random.c 2169 2013-08-24 19:02:04Z beerli $
 #include "tools.h"
 #include "priors.h"
 #include "migrate_mpi.h"
-#ifdef WIN32
-#include <sys/timeb.h>
-#else /* WIN32 */
 #include <sys/time.h>
-#endif /* WIN32 */
 
 
 #ifdef MERSENNE_TWISTER
@@ -559,11 +555,7 @@ void getseed_lcg (option_fmt *options)
     init_lcg(options);
     if(options->randomsubset>0 && options->randomsubsetseed > 0)
       {
-#ifdef WIN32
-	srand((unsigned int) options->randomsubsetseed);
-#else
 	srand48((unsigned int) options->randomsubsetseed);
-#endif
       }
 }
 
@@ -593,11 +585,7 @@ void getseed_mt (option_fmt *options)
     }
   if(options->randomsubset>0 && options->randomsubsetseed > 0)
     {
-#ifdef WIN32
-      srand((unsigned int) options->randomsubsetseed);
-#else
       srand48((unsigned int) options->randomsubsetseed);
-#endif
     }
 }
 ///

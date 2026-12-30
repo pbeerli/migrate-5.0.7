@@ -2344,16 +2344,11 @@ void pseudonu_tn93 (mutationmodel_fmt *s, proposal_fmt *proposal, xarray_fmt *xx
     }
   (void) proposal;
   //static long count=0;
-#ifdef WINDOWS
-  MYREAL p1[10][4][4];
-  MYREAL p2[10][4][4];
-#else
   // clang with -Weverything complains about vla variable length array
   //MYREAL p1[s->numsiterates][4][4];
   //MYREAL p2[s->numsiterates][4][4];
   MYREAL p1[10][4][4];
   MYREAL p2[10][4][4];
-#endif
   const MYREAL u1 = v1;
   const MYREAL u2 = v2;
   const long numpatterns = s->numpatterns + s->addon;

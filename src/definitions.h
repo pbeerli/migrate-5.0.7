@@ -123,29 +123,7 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define HAVE_STRFTIME 1
 //#define HIGHBITS
 // #define MIGRATE_MALLOC
-//#ifdef macintosh
-//    #define MAC
-//    #include <ansi_prefix.mac.h> /*fixes time problems */
-//#else /*macintosh */
-//    #define DOS
-//    #undef HAVE_STRINGS_H
-//    #undef HAVE_LGAMMA
-//    #define HAVE_STRFTIME 1
-//    #define HIGHBITS
-//    #define MIGRATE_MALLOC
-//   #endif /*windows */
-//#endif /*MWERKS*/
 
-#ifdef WIN32
-    #define DOS
-    #undef HAVE_STRINGS_H
-    #undef HAVE_LGAMMA
-    #ifndef HAVE_STRFTIME
-       #define HAVE_STRFTIME
-    #endif
-    #undef HAVE_STRSEP
-    #include "windows_timveval.h"
-#endif
 
 /* we have found no strftime() and replace the time
    output with blanks*/
@@ -240,18 +218,6 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include <math.h>
 #include <limits.h>
 
-#ifdef WINDOWS
-  #define __attribute__(A) /* do nothing */
-  #define MYINLINE inline
-  #undef DBL_EPSILON
-//    #undef MYREAL_MAX
-  #define __restrict /*__restrict*/
-  #include <float.h>
-  #define MYISNAN _isnan
-  #define MYFINITE isfinite
-  #define MYSNPRINTF _snprintf
-  #define MYCOMPLEX _Dcomplex 
-#else  
   #define MYISNAN  isnan
   #define MYFINITE isfinite
   #define MYSNPRINTF snprintf
@@ -264,7 +230,6 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
   #else
      #define MYINLINE inline
   #endif
-#endif
 
 /*if we use this then we guard against allocation problems */
 /* redefinitions of calloc, malloc, realloc are in sighandler.h*/
@@ -288,15 +253,8 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 //#define FClose(file) if (file) fclose(file) ; file=NULL
 #define znzClose(file) do { if (file) { znzclose(file) ; file=NULL; } } while(0)
 //#define znzClose(file) if (file) znzclose(file) ; file=NULL
-#ifdef WIN32
-#ifndef WINDOWS
-#define WINDOWS
-#endif
-#include <windows.h>
-#else
 typedef int boolean;
 //typedef unsigned char boolean;
-#endif
 #ifndef TRUE
 #define TRUE    (boolean) 1
 #endif
@@ -863,9 +821,6 @@ long chains is used */
 #endif
 #ifdef __APPLE__
 #define MYSYSTEM "Macintosh"
-#endif
-#ifdef __WIN32__
-#define MYSYSTEM "Windows"
 #endif
 #ifdef __CYGWIN__
 #define MYSYSTEM "Windows(cygwin)"

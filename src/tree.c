@@ -2786,11 +2786,7 @@ jumble (long *s, long n)
 }
 
 
-#ifdef WIN32
-#define SUBSETRANDOM (((double) rand())/((double) RAND_MAX))
-#else
 #define SUBSETRANDOM (drand48())
-#endif
 
 // this uses a different stream than the usual random number 
 // and is used to guarantee that the selection of individual subsets can be 

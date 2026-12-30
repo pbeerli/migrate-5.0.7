@@ -2824,13 +2824,7 @@ boolean menuStrategy_bayes(option_fmt * options)
     break;
   case BAYESBINNING:
     fprintf(stdout,"\n\n\nBinning of posterior has to be set in the prior specification\n\n\n");
-#ifdef WINDOWS
-    fprintf(stdout,"press return to continue");
-    FGETS(input, LINESIZE, stdin);
-    input[0]='\0';
-#else
     sleep(5);
-#endif
     break;
   case BAYESPRETTY:
     printf("Specify the method for plotting the posterior distribution!\n");

@@ -892,21 +892,12 @@ MYREAL probg_treetimes_local(world_fmt* world, timelist_fmt * treetimes)
 	    mlalpha = mlalphas[xx-1];	 
 	   //mittag-leffler
 	  double pw = waitprobcoal + waitprobmig + waitprob_spec;
-#ifdef WINDOWS
-	  _Dcomplex pwc = {pw,0.0};
-	  _Dcomplex mlfc = mittag_leffler(mlalpha, mlalpha, pwc);
-#else
 	  MYCOMPLEX mlfc = mittag_leffler(mlalpha, mlalpha, pw);
-#endif
 	  double mlfval = creal(mlfc);    
 	  double mittag_result = LOG(deltatime2)*(mlalpha-1.0) + mlfval + eventprob;
 	  if (type == 't')
 	    {   /* no event: survival E_alpha(pw) instead of the density */
-#ifdef WINDOWS
-	      mittag_result = creal(mittag_leffler(mlalpha, 1.0, pwc));
-#else
 	      mittag_result = creal(mittag_leffler(mlalpha, 1.0, pw));
-#endif
 	    }
 	  sumprob += mittag_result;
 	  assert(!isnan(sumprob));

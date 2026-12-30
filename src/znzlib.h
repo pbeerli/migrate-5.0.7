@@ -115,9 +115,7 @@ int znzgetc(znzFile file);
   /* added by Peter Beerli 2010*/
 int znzungetc(int c, znzFile file);
 
-#if !defined(WIN32)
 int znzprintf(znzFile stream, const char *format, ...);
-#endif
 
 /*=================*/
 #ifdef  __cplusplus

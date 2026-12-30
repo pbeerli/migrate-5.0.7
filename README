@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.132
+# Migrate 6.1.135
 
 Released December 2026
 
@@ -53,8 +53,11 @@ links a system libharu instead, after checking that it has this fix.
 `lib/zlib` is upstream zlib kept for reference only — **the build does not
 compile it**, so it uses the zlib your system provides.
 
-Linux and macOS are supported. On Windows, build and run under WSL, Cygwin
-or MSYS2 with the same instructions; there is no native Windows build.
+Linux and macOS are supported. On Windows, build and run migrate in WSL2 (for
+example with Ubuntu: `wsl --install -d Ubuntu`) with the instructions for
+Linux. There is no native Windows build: MinGW, including the UCRT64 and
+MINGW64 environments of MSYS2, lacks Unix functions migrate needs, and
+configure stops there.
 
 ### Building
 
@@ -69,7 +72,7 @@ From a release tarball, skip `autoreconf -i` — `configure` is already there.
 `configure` ends with a summary. Read it; it is the quickest way to see what
 you are actually about to build:
 
-      migrate 6.1.127 is configured:
+      migrate 6.1.135 is configured:
 
         C compiler .............. gcc -O3 -DNDEBUG
         install prefix .......... /usr/local

@@ -54,13 +54,11 @@ How to experiment with MIGRATE:
   on a Mac (because I program MIGRATE on one); almost as easy on Linux
   (1. because I run my simulations on a large Unix cluster, but is
   more problematic because there are many different flavors of Linux
-  with their own little quirks); if you insist on running windows use
-  the supplied binary, compiling yourself you will need to be programming
-  person on windows (I am not, I struggle every time I compile migrate
-  on windows -- if you want to compile the parallel version on windows,
-  there are some instructions, but they are most likely
-  incomplete/misleading, etc. -- if you have a better way to do this,
-  please let me know!).
+  with their own little quirks). Windows is not supported directly and
+  there is no Windows binary: use WSL2, which runs a real Linux inside
+  Windows. In PowerShell, "wsl --install -d Ubuntu" installs it; then
+  build and run migrate there as on Linux (see README). MinGW and the
+  MSYS2 environments UCRT64 and MINGW64 do not work.
 
 - if you have read to here and have not found an answer to your
   question, send me your question, and I will improve this document.

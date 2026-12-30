@@ -17,6 +17,21 @@ AC_PROG_CC
 AC_PROG_CXX
 AC_PROG_INSTALL
 
+# No native Windows build: MinGW (also MSYS2 UCRT64 and MINGW64) has no
+# sys/resource.h, execinfo.h, strsep or drand48. Say so here instead of failing
+# in the middle of make. WSL2 and Cygwin do not define _WIN32.
+AC_MSG_CHECKING([for a Unix-like system])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#ifdef _WIN32
+#error native Windows
+#endif
+]], [])],
+  [AC_MSG_RESULT([yes])],
+  [AC_MSG_RESULT([no])
+   AC_MSG_ERROR([this compiler builds native Windows programs, which migrate does not support.
+  On Windows use WSL2 with Ubuntu (in PowerShell: wsl --install -d Ubuntu)
+  and build migrate there as on Linux; see README.])])
+
 AC_CHECK_LIB([m], [pow], [MATHLIBS="-lm"], [MATHLIBS=""])
 AC_SUBST([MATHLIBS])
 

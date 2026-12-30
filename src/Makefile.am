@@ -42,7 +42,7 @@ noinst_HEADERS = \
     mutationmodel.h options.h pretty.h priors.h random.h reporter.h \
     romberg.h savitzky_golay.h seqerror.h sequence.h sighandler.h \
     skyline.h skyparam.h slice.h sort.h speciate.h tables.h tools.h \
-    tree.h uep.h watterson.h windows_timveval.h windowupdate.h world.h \
+    tree.h uep.h watterson.h windowupdate.h world.h \
     znzlib.h hpdf_ua.h hpdf_ua_private.h pretty_ua.h pdf_fonts_embedded.h \
     convergence.h joint_combine.h joint_ml.h mlf_hastings.h
 

@@ -41,9 +41,7 @@
    $Id: sighandler.c 2158 2013-04-29 01:56:20Z beerli $                  
    ----------------------------------------------------- */
 /*! \file sighandler.c */
-#ifndef WINDOWS
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
-#endif
 
 //#ifndef CLANG_ANALYZER_NORETURN
 //#if __has_feature(attribute_analyzer_noreturn)
@@ -56,9 +54,7 @@
 
 #include "sighandler.h"
 #include <wchar.h>
-#ifndef WIN32
 #include <unistd.h>   /* _exit(): the only async-signal-safe way out */
-#endif
 #include "migrate_mpi.h"
 #ifdef ZNZ
 #include "znzlib.h"
@@ -90,7 +86,6 @@ signalhandling (long switcher)
 {
     if (switcher == ON)
     {
-#ifndef WIN32
 #ifndef __MWERKS__
 /* SIGIOT is SIGABRT on Linux. abort() comes from glibc's own heap checks
    ("double free or corruption"), i.e. the heap is already broken: running
@@ -106,7 +101,6 @@ signalhandling (long switcher)
         signal (SIGXFSZ, signalhandler);
 #endif
 #endif
-#endif
 
         signal (SIGFPE, signalhandler);
         signal (SIGSEGV, signalhandler);
@@ -114,7 +108,6 @@ signalhandling (long switcher)
     }
     else
     {
-#ifndef WIN32
 #ifndef __MWERKS__
 #ifdef SIGIOT
         signal (SIGIOT, SIG_DFL);
@@ -126,7 +119,6 @@ signalhandling (long switcher)
 
         signal (SIGXCPU, SIG_DFL);
         signal (SIGXFSZ, SIG_DFL);
-#endif
 #endif
 #endif
         signal (SIGFPE, SIG_DFL);
@@ -151,7 +143,6 @@ signalhandler (int sig)
     print_stack_trace();
     switch (sig)
     {
-#ifndef WIN32
 #ifndef __MWERKS__
 #ifdef SIGIOT
     case SIGIOT:
@@ -237,7 +228,6 @@ signalhandler (int sig)
         ////break;
 
 #endif /**__MWERKS__*/
-#endif /**WIN32*/
     case SIGFPE:
 #ifdef MPI
 
@@ -293,7 +283,6 @@ signalhandler (int sig)
     default:
         break;
     }
-#ifndef WIN32
 #ifndef __MWERKS__
     /* SIGABRT deliberately not re-armed: see signalhandling() */
     signal (SIGTRAP, signalhandler);
@@ -303,7 +292,6 @@ signalhandler (int sig)
 
     signal (SIGXCPU, signalhandler);
     signal (SIGXFSZ, signalhandler);
-#endif
 #endif
 #endif
     signal (SIGFPE, signalhandler);
@@ -334,7 +322,7 @@ void usererror (char string[], ...)
     exit (EXIT_FAILURE);
 }
 
-#if defined(__clang__) && !defined(WINDOWS)
+#if defined(__clang__)
 __attribute((analyzer_noreturn))
 #endif
 void sig_error (char string[], char filename[], long line)
