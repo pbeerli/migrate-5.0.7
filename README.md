@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.137
+# Migrate 6.1.138
 
 Released December 2026
 
@@ -72,7 +72,7 @@ From a release tarball, skip `autoreconf -i` — `configure` is already there.
 `configure` ends with a summary. Read it; it is the quickest way to see what
 you are actually about to build:
 
-      migrate 6.1.137 is configured:
+      migrate 6.1.138 is configured:
 
         C compiler .............. gcc -O3 -DNDEBUG
         install prefix .......... /usr/local
@@ -230,8 +230,11 @@ Models and analyses
   integration with Bezier correction, stepping stone, harmonic mean); use
   static heating (heating=YES:1:LINEAR:N, POWER:N, or POWER:N:SHAPE with
   beta = x^(1/SHAPE), SHAPE 0.3 = POWER, 1 = LINEAR) for model comparison.
-- Convergence diagnostics: effective sample sizes (batch means) and the
-  Gelman-Rubin statistic across replicates.
+- Convergence diagnostics: effective sample sizes (batch means), the
+  Gelman-Rubin statistic across replicates, and a convergence table per
+  locus: the replicates, each from its own random tree, are compared on the
+  parameters and on the trees (split R-hat, independent samples, burn-in),
+  and loci that fail are marked. It needs replicates (replicate=YES:10).
 - Relabeling/merging of populations and random subsets of individuals.
 
 
@@ -316,4 +319,4 @@ HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTIO
 CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
 OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Last update: December 8, 2026
+Last update: December 30, 2026

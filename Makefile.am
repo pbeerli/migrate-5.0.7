@@ -10,6 +10,7 @@ SUBDIRS = src
 # directory's headers (matching the pattern the haru entries below
 # already use) covers every platform variant, not just the one this
 # machine happens to need.
+# contribution: by name, the directory also holds zip files that are not in git
 EXTRA_DIST = \
   tools/check_libhpdf_tounicode.c \
   lib/haru/SYNCED_FROM \
@@ -27,7 +28,31 @@ EXTRA_DIST = \
   GUIDANCE \
   README.md \
   migrate_logo.png \
-  example/*
+  example/* \
+  contribution/bayes-posthoc-analysis.R \
+  contribution/bayes-posthoc-analysis_Fourdrilis.R \
+  contribution/combine-sumfiles \
+  contribution/compile_aix \
+  contribution/compile_icc \
+  contribution/fasta2genotype.py \
+  contribution/fasta2genotype/README \
+  contribution/fasta2genotype/fasta2genotype.py \
+  contribution/fasta2genotype/test.fa \
+  contribution/fasta2genotype/test.populations \
+  contribution/fasta2genotype/test.vcf \
+  contribution/fasta2genotype/test.whiteloci \
+  contribution/fasta2mig \
+  contribution/fastas2mig \
+  contribution/mathfile-contour.nb \
+  contribution/mba \
+  contribution/mig2snp.py \
+  contribution/migrate_stacks/README \
+  contribution/migrate_stacks/example.fasta \
+  contribution/migrate_stacks/fasta2genotype.py \
+  contribution/migrate_stacks/migrate_infile.stacks2mig \
+  contribution/migrate_stacks/stacks2migrate.py \
+  contribution/structure2mig.py \
+  contribution/vcf2mig.py
 
 DISTCLEANFILES = \
   lib/SFMT-src-1.5.1/SFMT.o

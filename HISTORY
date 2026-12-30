@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 30  Migrate 6.1.138 The release tarball contains the scripts of the
+             contribution directory (vcf2mig.py and others); the README
+             describes the convergence table per locus. The program is the
+             same as 6.1.137 [Peter Beerli].
+
 December 30  Migrate 6.1.137 Fixed: the progress table on the screen and in the
              log showed nan as the acceptance ratio of the genealogies when
              growth is fixed at zero for some populations or used with
@@ -37,7 +42,7 @@ December 15  Migrate 6.1.135 Fixed: Mittag-Leffler with splits could keep chains
              parameter outside its prior bounds; a buffer overflow in the
              bayesallfile writer with very large values [Peter Beerli].
 
-December 13  Migrate 6.1.134Log-uniform histograms in the PDF show the density per
+December 13  Migrate 6.1.134 Log-uniform histograms in the PDF show the density per
              unit of the parameter, so the peak is the table's mode and the HPD
              shading surrounds it (the bin masses were the density of the log,
              peaked right of the mode) [Peter Beerli].
