@@ -5372,12 +5372,15 @@ bayes_progress(world_fmt *world, long ten)
 	long g;
 	for(g=0;g<world->grownum;g++)
 	  {
-	    double propwindow = bayes->delta[np+g];
-	    long d=g;
-	    while ( d < world->options->growpops_numalloc && world->options->growpops[d]==0)
-	      d++;			
+	    double propwindow;
+	    long d=0;   /* the first population of group g+1 holds its counters */
+	    while ( d < world->options->growpops_numalloc && world->options->growpops[d]!=g+1)
+	      d++;
+	    if (d >= world->options->growpops_numalloc)
+	      continue;
 	    mysnprintf(paramstr,LINESIZE,"Growth_%li",d+1);
 	    j = np + d;
+	    propwindow = bayes->delta[j];
 	    if(bayes->trials[j]>0)
 	      accrat = (MYREAL) bayes->accept[j]/bayes->trials[j];
             else
@@ -5385,27 +5388,29 @@ bayes_progress(world_fmt *world, long ten)
 	    if(world->options->has_autotune)
 	      {
 		bufsize += mysnprintf(buffer+bufsize,LINESIZE, "           %-12.12s     % 5.3f    % 10.5f  %9.3f % 8.3f % 8.2f\n",
-				   paramstr, accrat, world->growth[g], propwindow, autocorr[np+g],effsample[np+g]);
+				   paramstr, accrat, world->growth[g], propwindow, autocorr[j],effsample[j]);
 	      }
 	    else
 	      {
 		bufsize += mysnprintf(buffer+bufsize,LINESIZE, "           %-12.12s     % 3.2f % 10.5f % 8.3f % 8.2f\n",
-				   paramstr, accrat, world->growth[g], autocorr[np+g], effsample[np+g]);
+				   paramstr, accrat, world->growth[g], autocorr[j], effsample[j]);
 	      }
 	  }
-	j0 = np+world->grownum; //the genealogy is the last element in autocorr and effsample
       }
     if (world->has_mlalpha && world->tri_mlalpha != FIXED)
       {
 	long g;
 	for(g=0;g<world->mlalphanum;g++)
 	  {
-	    double propwindow = bayes->delta[npg+g];
-	    long d=g;
-	    while ( d < world->options->mlalphapops_numalloc && world->options->mlalphapops[d]==0)
-	      d++;			
+	    double propwindow;
+	    long d=0;   /* the first population of group g+1 holds its counters */
+	    while ( d < world->options->mlalphapops_numalloc && world->options->mlalphapops[d]!=g+1)
+	      d++;
+	    if (d >= world->options->mlalphapops_numalloc)
+	      continue;
 	    mysnprintf(paramstr,LINESIZE,"ML-alpha_%li  ",d+1);
 	    j = npg + d;
+	    propwindow = bayes->delta[j];
 	    if(bayes->trials[j]>0)
 	      accrat = (MYREAL) bayes->accept[j]/bayes->trials[j];
             else
@@ -5413,25 +5418,29 @@ bayes_progress(world_fmt *world, long ten)
 	    if(world->options->has_autotune)
 	      {
 		bufsize += mysnprintf(buffer+bufsize,LINESIZE, "           %-12.12s     % 5.3f    % 10.5f  %9.3f % 8.3f % 8.2f\n",
-				   paramstr, accrat, world->mlalpha[g], propwindow, autocorr[np+g],effsample[np+g]);
+				   paramstr, accrat, world->mlalpha[g], propwindow, autocorr[j],effsample[j]);
 	      }
 	    else
 	      {
 		bufsize += mysnprintf(buffer+bufsize,LINESIZE, "           %-12.12s     % 3.2f % 10.5f % 8.3f % 8.2f\n",
-				      paramstr, accrat, world->mlalpha[g], autocorr[np+g], effsample[np+g]);
+				      paramstr, accrat, world->mlalpha[g], autocorr[j], effsample[j]);
 	      }
 	  }
-	j0 = np+world->mlalphanum; //the genealogy is the last element in autocorr and effsample
       }
+    /* the genealogy comes after all parameters, one place per population for
+       growth and alpha also where they are fixed (counting only the estimated
+       ones read an empty place: nan) */
+    j0 = world->numparam;
+    accrat = bayes->trials[j0] > 0 ? (MYREAL) bayes->accept[j0] / (MYREAL) bayes->trials[j0] : 0.0;
     if(world->options->has_autotune)
     {
         mysnprintf(buffer+bufsize,LINESIZE, "           Genealogies      % 5.3f % 13.5f      ---   % 8.3f % 8.2f\n",
-                (MYREAL) bayes->accept[j0] / (MYREAL) bayes->trials[j0],world->likelihood[world->numlike-1], autocorr[j0],effsample[j0]);
+                accrat,world->likelihood[world->numlike-1], autocorr[j0],effsample[j0]);
     }
     else
     {
         mysnprintf(buffer+bufsize,LINESIZE, "           Genealogies      % 5.3f % 13.5f % 8.3f % 8.2f\n",
-                (MYREAL) bayes->accept[j0]/bayes->trials[j0],world->likelihood[world->numlike-1], autocorr[j0],effsample[j0]);
+                accrat,world->likelihood[world->numlike-1], autocorr[j0],effsample[j0]);
     }
     if(progress)
     {
