@@ -12,6 +12,18 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 30  Migrate 6.1.136 Ported from 7.1.5: a convergence table per locus
+             compares the replicates (split R-hat, independent samples,
+             burn-in) in the outfile and PDF; the example parmfiles use
+             replicate=YES:10. Sampling is faster: only the parts of the
+             genealogy density that changed are computed again (a heated
+             locus with 11 populations and 5 splits: 13.5 to 6.3 s). The Joint
+             with sharp splits is 4 to 10 times as fast and needs less memory
+             (same estimates). With splits, a run does not repeat a 6.1.135
+             run with the same seed exactly (rounding). Removed: the Windows
+             code; native Windows (MinGW, MSYS2) is not supported, configure
+             stops there, use WSL2 [Peter Beerli].
+
 December 15  Migrate 6.1.135 Fixed: Mittag-Leffler with splits could keep chains
              stuck in an impossible start genealogy all run, and heated swaps
              passed those states to the cold chain; the scaler could accept a

@@ -44,8 +44,8 @@ OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
    only on the cold chain and only for those modes, so a default static run
    now pays nothing where it used to pay unconditionally. */
 #define TI_NBINS 512
-#define MIGRATEVERSION "6.1.135"
-#define MIGRATESUBVERSION "December-15-2026"
+#define MIGRATEVERSION "6.1.136"
+#define MIGRATESUBVERSION "December-30-2026"
 
 #define MAINTAINER "Peter Beerli <beerli@fsu.edu>"
 /* compiler directives */

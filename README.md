@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.135
+# Migrate 6.1.136
 
 Released December 2026
 
@@ -72,7 +72,7 @@ From a release tarball, skip `autoreconf -i` — `configure` is already there.
 `configure` ends with a summary. Read it; it is the quickest way to see what
 you are actually about to build:
 
-      migrate 6.1.135 is configured:
+      migrate 6.1.136 is configured:
 
         C compiler .............. gcc -O3 -DNDEBUG
         install prefix .......... /usr/local
