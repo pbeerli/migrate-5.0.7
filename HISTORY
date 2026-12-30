@@ -12,6 +12,13 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 30  Migrate 6.1.137 Fixed: the progress table on the screen and in the
+             log showed nan as the acceptance ratio of the genealogies when
+             growth is fixed at zero for some populations or used with
+             Mittag-Leffler alpha, and values of another parameter with other
+             growth settings. Estimates, outfile and PDF were not affected
+             [Peter Beerli].
+
 December 30  Migrate 6.1.136 Ported from 7.1.5: a convergence table per locus
              compares the replicates (split R-hat, independent samples,
              burn-in) in the outfile and PDF; the example parmfiles use
