@@ -81,7 +81,6 @@ example/outfile_msat.pdf
 example/outfile_snp
 example/outfile_snp.pdf
 example/runtest
-example/twoswisstowns.assign
 src/#mcmc1.c#
 src/.#mcmc1.c
 example-saved/tmp/
