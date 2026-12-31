@@ -12,6 +12,12 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 31  Migrate 6.1.140 A data file that is not in the migrate format
+             (FASTA, NEXUS, PHYLIP, VCF, ...) stops with a message; it was
+             read as nonsense before. The README describes the first line of
+             the infile and that comments (#) may come before it. Results
+             are unchanged [Peter Beerli].
+
 December 30  Migrate 6.1.139 Fixed a crash in the menu: accepting the default
              name of a file with <return> (output, log, genealogy, event,
              skyline, seed file and others) ended the program. Typing the

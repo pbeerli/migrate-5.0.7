@@ -1,6 +1,6 @@
 <img src="migrate_logo.png" alt="Migrate logo: two populations, red and blue, with a genealogy connecting their samples" width="120">
 
-# Migrate 6.1.139
+# Migrate 6.1.140
 
 Released December 2026
 
@@ -72,7 +72,7 @@ From a release tarball, skip `autoreconf -i` — `configure` is already there.
 `configure` ends with a summary. Read it; it is the quickest way to see what
 you are actually about to build:
 
-      migrate 6.1.139 is configured:
+      migrate 6.1.140 is configured:
 
         C compiler .............. gcc -O3 -DNDEBUG
         install prefix .......... /usr/local
@@ -248,6 +248,11 @@ Output files
   skyline the skyline file), print-tree (genealogies) and logfile.
 - Input: parmfile (all options; the menu can save it), infile (data),
   and optionally tipdate-file and distfile.
+- The infile starts with the number of populations, the number of loci and a
+  title, optionally with a letter for the datatype in front (S 3 10 title).
+  Lines that start with # are comments and may also come before this line.
+  Other formats (FASTA, NEXUS, PHYLIP, ...) are not read: migrate stops with
+  a message.
 
 
 Running the examples

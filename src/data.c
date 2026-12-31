@@ -957,6 +957,132 @@ void check_ascii(FILE *infile)
     }
 }
 ///
+/// TRUE if s holds at least minlen characters, blanks not counted, all of them from the set
+static boolean only_letters_of (const char *s, const char *set, long minlen)
+{
+  long n = 0;
+  for (; *s != '\0'; s++)
+    {
+      if (isspace ((unsigned char) *s))
+	continue;
+      if (strchr (set, toupper ((unsigned char) *s)) == NULL)
+	return FALSE;
+      n++;
+    }
+  return n >= minlen;
+}
+
+/// The infile must be in the migrate format: comments (#), then a line with an optional
+/// letter for the datatype, the number of populations, the number of loci and a title, then
+/// the sites line or the first population. Anything else (FASTA, NEXUS, PHYLIP, ...) stops
+/// here with a message; it used to be read as nonsense. The file is read ahead only.
+static void check_infile_format (FILE *infile, option_fmt *options)
+{
+  fpos_t here;
+  long allocbufsize = LINESIZE;
+  long i;
+  char *input;
+  char *p, *q;
+  char shown[61];
+  const char *format = NULL;
+  boolean ok = FALSE;
+  boolean first = TRUE;
+  if (fgetpos (infile, &here) != 0)
+    return;
+  input = (char *) mycalloc (allocbufsize, sizeof (char));
+  /* NEXUS and VCF start with the comment sign of migrate */
+  do
+    {
+      input[0] = '\0';
+      FGETS2 (&input, &allocbufsize, infile);
+      if (first && !strncasecmp (input, "#NEXUS", 6) && !isalnum ((unsigned char) input[6]))
+	format = "a NEXUS";
+      else if (first && !strncmp (input, "##fileformat=VCF", 16))
+	format = "a VCF";
+      if (first || input[0] != '#')
+	{
+	  for (i = 0; i < 60 && input[i] != '\0' && strchr (CRLF, input[i]) == NULL; i++)
+	    shown[i] = isprint ((unsigned char) input[i]) || input[i] == '\t' ? input[i] : '?';
+	  shown[i] = '\0';
+	}
+      first = FALSE;
+    }
+  while (format == NULL && input[0] == '#' && !feof (infile));
+  if (format == NULL)
+    {
+      p = input;
+      if (*p == '>')
+	format = "a FASTA";
+      else if (*p == '@')
+	format = "a FASTQ";
+      else if (*p == '<')
+	format = "an XML or HTML";
+      else if (!strncmp (p, "CLUSTAL", 7))
+	format = "a CLUSTAL";
+      else
+	{
+	  if (*p != '\0' && strchr ("abmsnhufg", tolower ((unsigned char) *p)) != NULL)
+	    p++;		/* the optional datatype, as in "S 3 10 title" */
+	  if (strtol (p, &q, 10) > 0 && q != p && isspace ((unsigned char) *q))
+	    {
+	      p = q;
+	      ok = strtol (p, &q, 10) > 0 && q != p;
+	    }
+	}
+    }
+  if (ok)
+    {
+      /* PHYLIP has two numbers on the first line, too, but then a name and a sequence */
+      do
+	{
+	  input[0] = '\0';
+	  FGETS2 (&input, &allocbufsize, infile);
+	}
+      while (input[0] == '#' && !feof (infile));
+      p = input;
+      while (isspace ((unsigned char) *p))
+	p++;
+      if (*p != '\0' && *p != '(' && *p != '[')
+	{
+	  boolean digit = FALSE, number = TRUE;
+	  for (q = p; *q != '\0' && !isspace ((unsigned char) *q); q++)
+	    {
+	      if (isdigit ((unsigned char) *q))
+		digit = TRUE;
+	      else
+		number = FALSE;
+	    }
+	  if (number)		/* number of sites or individuals, or a sequence called 1 */
+	    ok = !only_letters_of (q, "ACGTUN-?", 30);
+	  else
+	    ok = digit && !only_letters_of (q, "ACGTURYKMSWBDHVN-?.", 10)
+	      && !(strlen (input) > 10 && only_letters_of (input + 10, "ACGTURYKMSWBDHVN-?.", 10));
+	  if (!ok)
+	    format = "a PHYLIP";
+	}
+    }
+  if (!ok)
+    {
+      char what[LINESIZE];
+      if (format != NULL)
+	mysnprintf (what, LINESIZE, "looks like %s file and is not in the migrate format", format);
+      else
+	mysnprintf (what, LINESIZE, "is not in the migrate format");
+      usererror ("The data file \"%s\" %s.\n"
+		 "Its first line is: %s\n"
+		 "A migrate data file starts with the number of populations, the number of loci and a title,\n"
+		 "for example:\n"
+		 "   3 10 My data\n"
+		 "or with a letter for the datatype in front:\n"
+		 "   S 3 10 My data\n"
+		 "Comment lines that start with # may come before it.\n"
+		 "Convert the data to the migrate format, see the data format section of the manual.\n",
+		 options->infilename, what, shown);
+    }
+  fsetpos (infile, &here);
+  myfree (input);
+}
+
 /// read the first line of the data file
 /// \param infile datafilename
 /// \param data   data structure that holds all the data
@@ -968,6 +1094,7 @@ void read_header (FILE * infile, data_fmt * data, option_fmt * options)
     char title[LINESIZE];
     strcpy(title,"\0");
     //disabled for now: check_ascii(infile);
+    check_infile_format (infile, options);
     input[0] = '#';
     while(input[0]=='#')
       {
