@@ -12,6 +12,11 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 30  Migrate 6.1.139 Fixed a crash in the menu: accepting the default
+             name of a file with <return> (output, log, genealogy, event,
+             skyline, seed file and others) ended the program. Typing the
+             name worked. Results are unchanged [Peter Beerli].
+
 December 30  Migrate 6.1.138 The release tarball contains the scripts of the
              contribution directory (vcf2mig.py and others); the README
              describes the convergence table per locus. The program is the

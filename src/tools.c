@@ -1478,7 +1478,9 @@ void remove_trailing_blanks(char **filename)
   pos = (long) strlen(*filename);
   while (pos>0 && isspace( (*filename)[pos-1]))
     pos--;
-  (*filename)[pos] = '\0';   
+  /* no blanks: nothing to write, the text may be a constant (default names of the menu) */
+  if ((*filename)[pos] != '\0')
+    (*filename)[pos] = '\0';
 }
 
 ///
