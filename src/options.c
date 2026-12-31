@@ -743,6 +743,12 @@ read_options_master (option_fmt * options)
 	    fgetpos(options->parmfile, &thePos);
         }
     }
+    else
+    {
+        warning ("Parmfile \"%s\" not found: migrate uses its default settings\n", options->parmfilename);
+        option_note ("Parmfile \"%s\" not found: this run used the default settings and any changes made in the menu",
+                     options->parmfilename);
+    }
 }
 
 #ifdef MPI
