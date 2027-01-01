@@ -2188,11 +2188,19 @@ static double *ordm_e = NULL;       /* G+1 grid edges */
 static double *ordm_lm = NULL;      /* nodes x G log marginal density */
 static double *ordm_min = NULL, *ordm_max = NULL;
 
+/* the parameter that stands for p: tied splits (t, the splits of one
+   ancestor) share the D of the first one in the species model */
 static long ordm_rep (world_fmt *world, long p)
 {
-  long j;
+  long j, k, q;
+  const species_fmt *s = world->species_model;
   if (shortcut (p, world, &j) && j >= 0)
     return j;
+  for (k = 0; k < world->species_model_size; k++)
+    if (s[k].type == 't' && s[k].paramindex_mu == p)
+      for (q = 0; q < k; q++)
+        if (s[q].type == 't' && s[q].from == s[k].from)
+          return s[q].paramindex_mu;
   return p;
 }
 
@@ -2366,6 +2374,12 @@ static void ordm_setup (world_fmt *world)
         lm[g] = (lm[g] > 0.0 && sum > 0.0) ? log (lm[g] / sum) : (double) -HUGE;
       if (used[k] && ordm_max[k] > ordm_min[k] && sum > 0.0)
         ordm_node[rep[k]] = k;
+    }
+  for (k = 0; k < ns; k++)   /* every member of a tied group uses the group's marginal */
+    {
+      const long p = world->species_model[k].paramindex_mu;
+      if (world->species_model[k].type == 't')
+        ordm_node[p] = ordm_node[ordm_rep (world, p)];
     }
   myfree (rep); myfree (par); myfree (used); myfree (ord);
   myfree (x); myfree (w); myfree (f); myfree (U); myfree (A); myfree (T);
