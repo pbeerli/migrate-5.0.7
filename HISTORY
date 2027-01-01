@@ -12,6 +12,15 @@ Version numbers: 4 major version [addition of forces, big rearrangements]
 -------------------------------------------------------------------------
                                      2026
 -------------------------------------------------------------------------
+December 31  Migrate 6.1.141 Fixed wrong All rows of the divergence times
+             with tied splits (t in custom-migration) when an ancestor
+             itself splits off an older ancestor, with several loci (since
+             6.1.108): the two splits of an ancestor got different values.
+             The values per locus and the Joint were correct.
+             New warning on the screen and in the outfile when the
+             parmfile is not found and the default settings are used
+             [Peter Beerli].
+
 December 31  Migrate 6.1.140 A data file that is not in the migrate format
              (FASTA, NEXUS, PHYLIP, VCF, ...) stops with a message; it was
              read as nonsense before. The README describes the first line of
